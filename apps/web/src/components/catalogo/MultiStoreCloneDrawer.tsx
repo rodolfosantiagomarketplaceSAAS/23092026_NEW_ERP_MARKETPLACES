@@ -49,30 +49,58 @@ function formatBRL(val: number): string {
   return val.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
 
-function generateAntiDuplicateTitle(rawTitle: string, maxChars: number): string {
-  const clean = rawTitle.trim().replace(/\s+/g, " ");
-  const suffixes = [" - Pronta Entrega", " - Envio Rápido", " - Original", " | Novo"];
+function trimToWordBoundary(text: string, maxLen: number): string {
+  const clean = text.trim().replace(/\s+/g, " ");
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen);
+  const lastSpace = sliced.lastIndexOf(" ");
+  return (lastSpace > 10 ? sliced.slice(0, lastSpace) : sliced).trim();
+}
 
-  for (const suffix of suffixes) {
-    if (!clean.toLowerCase().endsWith(suffix.toLowerCase())) {
-      if (clean.length + suffix.length <= maxChars) {
-        return `${clean}${suffix}`;
-      }
+function fitWithSuffix(base: string, suffix: string, maxChars: number): string {
+  const clean = base.trim().replace(/\s+/g, " ");
+  if (clean.toLowerCase().endsWith(suffix.trim().toLowerCase())) {
+    return trimToWordBoundary(clean, maxChars);
+  }
+  const available = Math.max(10, maxChars - suffix.length);
+  const head = trimToWordBoundary(clean, available);
+  return `${head}${suffix}`.slice(0, maxChars).trim();
+}
+
+export function generateAntiDuplicateTitle(
+  baseTitle: string,
+  currentTitle: string,
+  maxChars: number,
+  variantIndex: number
+): string {
+  const cleanBase = baseTitle.trim().replace(/\s+/g, " ");
+  const words = cleanBase.split(" ");
+
+  const reordered =
+    words.length >= 5
+      ? trimToWordBoundary(
+          [...words.slice(0, 2), ...words.slice(-2), ...words.slice(2, -2)].join(" "),
+          maxChars
+        )
+      : trimToWordBoundary([...words.slice(1), words[0]].join(" "), maxChars);
+
+  const candidates = [
+    fitWithSuffix(cleanBase, " Original", maxChars),
+    fitWithSuffix(cleanBase, " Premium", maxChars),
+    fitWithSuffix(cleanBase, " Pronta Entrega", maxChars),
+    reordered,
+    fitWithSuffix(cleanBase, " Novo", maxChars),
+  ];
+
+  // Escolhe a variação do ciclo que seja efetivamente diferente do título atual
+  for (let offset = 0; offset < candidates.length; offset++) {
+    const pick = candidates[(variantIndex + offset) % candidates.length];
+    if (pick && pick.toLowerCase() !== currentTitle.trim().toLowerCase()) {
+      return pick;
     }
   }
 
-  // Se já estiver próximo do limite de caracteres, reorganiza suavemente os termos finais
-  const words = clean.split(" ");
-  if (words.length >= 4) {
-    const last = words[words.length - 1];
-    const secondLast = words[words.length - 2];
-    if (last.length > 2 && secondLast.length > 2) {
-      const swapped = [...words.slice(0, -2), last, secondLast].join(" ");
-      return swapped.slice(0, maxChars).trim();
-    }
-  }
-
-  return clean.slice(0, maxChars).trim();
+  return candidates[0] || trimToWordBoundary(cleanBase, maxChars);
 }
 
 export function MultiStoreCloneDrawer({
@@ -122,6 +150,12 @@ export function MultiStoreCloneDrawer({
   const [publishErrorDetails, setPublishErrorDetails] = useState<string[]>([]);
   const [publishSuccess, setPublishSuccess] = useState<ClonePublishResponse | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [titleVariantIdx, setTitleVariantIdx] = useState<number>(0);
+  const [titleAdjustedFeedback, setTitleAdjustedFeedback] = useState<boolean>(false);
+  const [categoryFeedback, setCategoryFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
 
   const selectedTargetAccount = useMemo(
     () => targetAccounts.find((a) => a.id === targetAccountId) ?? null,
@@ -221,12 +255,25 @@ export function MultiStoreCloneDrawer({
   }, [open, source?.externalId, source?.sellerId, source?.sourceAccountId]);
 
   const revalidateForTarget = useCallback(
-    async (nextAccountId: string, overrideCatId?: string) => {
-      if (!source?.externalId || !nextAccountId) return;
+    async (nextAccountId: string, overrideCatId?: string, showFeedback = false) => {
+      if (!source?.externalId) return;
+      const effectiveAccountId = nextAccountId || targetAccountId;
+      if (!effectiveAccountId) {
+        if (showFeedback) {
+          setCategoryFeedback({
+            type: "error",
+            text: "Selecione uma conta de destino antes de validar a categoria.",
+          });
+        }
+        return;
+      }
+
       setValidatingTarget(true);
+      if (showFeedback) setCategoryFeedback(null);
+
       try {
         const qs = new URLSearchParams();
-        qs.set("targetAccountId", nextAccountId);
+        qs.set("targetAccountId", effectiveAccountId);
         if (source.sellerId) qs.set("sourceSellerId", source.sellerId);
         if (overrideCatId !== undefined && overrideCatId.trim() !== "") {
           qs.set("categoryId", overrideCatId.trim());
@@ -236,18 +283,49 @@ export function MultiStoreCloneDrawer({
           `/api/listings/${encodeURIComponent(source.externalId)}/clone-preview?${qs.toString()}`,
           { cache: "no-store" }
         );
-        const json = (await res.json().catch(() => null)) as ClonePreviewResponse | null;
-        if (res.ok && json?.success && json.validation) {
-          setValidation(json.validation);
-          if (overrideCatId === undefined) {
-            setCategoryId(json.validation.category_id || "");
+        const json = (await res.json().catch(() => null)) as
+          | (ClonePreviewResponse & { error?: string })
+          | null;
+
+        if (!res.ok || !json?.success || !json.validation) {
+          if (showFeedback) {
+            setCategoryFeedback({
+              type: "error",
+              text: json?.error || `Falha ao validar categoria (HTTP ${res.status}).`,
+            });
           }
+          return;
+        }
+
+        setValidation(json.validation);
+        if (overrideCatId === undefined) {
+          setCategoryId(json.validation.category_id || "");
+        }
+
+        if (showFeedback) {
+          const catLabel = json.validation.category_name
+            ? `${json.validation.category_id} (${json.validation.category_name})`
+            : json.validation.category_id || "Informada";
+          setCategoryFeedback({
+            type: "success",
+            text: `Categoria ${catLabel} validada — ${json.validation.required_attributes.length} atributo(s) obrigatório(s) verificado(s).`,
+          });
+        }
+      } catch (err) {
+        if (showFeedback) {
+          setCategoryFeedback({
+            type: "error",
+            text:
+              err instanceof Error
+                ? err.message
+                : "Erro de rede ao validar categoria.",
+          });
         }
       } finally {
         setValidatingTarget(false);
       }
     },
-    [source?.externalId, source?.sellerId]
+    [source?.externalId, source?.sellerId, targetAccountId]
   );
 
   const handleTargetAccountChange = (nextId: string) => {
@@ -676,11 +754,25 @@ export function MultiStoreCloneDrawer({
                     2. Título do Anúncio no Destino
                   </label>
                   <div className="flex items-center gap-2">
+                    {titleAdjustedFeedback && (
+                      <span className="text-[10.5px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                        ✓ Título ajustado
+                      </span>
+                    )}
                     <button
                       type="button"
-                      onClick={() =>
-                        setTitle((prev) => generateAntiDuplicateTitle(prev, maxTitleChars))
-                      }
+                      onClick={() => {
+                        const nextTitle = generateAntiDuplicateTitle(
+                          draft.title,
+                          title,
+                          maxTitleChars,
+                          titleVariantIdx
+                        );
+                        setTitle(nextTitle);
+                        setTitleVariantIdx((prev) => (prev + 1) % 5);
+                        setTitleAdjustedFeedback(true);
+                        setTimeout(() => setTitleAdjustedFeedback(false), 2200);
+                      }}
                       className="text-[11px] font-semibold text-[#3483FA] hover:underline cursor-pointer"
                     >
                       Ajuste rápido anti-duplicidade
@@ -1003,13 +1095,33 @@ export function MultiStoreCloneDrawer({
                   </div>
                   <button
                     type="button"
-                    onClick={() => revalidateForTarget(targetAccountId, categoryId)}
-                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs inline-flex items-center gap-1 cursor-pointer"
+                    disabled={validatingTarget || !categoryId.trim()}
+                    onClick={() => revalidateForTarget(targetAccountId, categoryId, true)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Validar Categoria</span>
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${validatingTarget ? "animate-spin text-[#3483FA]" : ""}`}
+                    />
+                    <span>{validatingTarget ? "Validando..." : "Validar Categoria"}</span>
                   </button>
                 </div>
+
+                {categoryFeedback && (
+                  <div
+                    className={`p-2 rounded text-[11px] font-semibold flex items-center gap-1.5 ${
+                      categoryFeedback.type === "success"
+                        ? "bg-emerald-50 border border-emerald-200 text-emerald-800"
+                        : "bg-rose-50 border border-rose-200 text-rose-800"
+                    }`}
+                  >
+                    {categoryFeedback.type === "success" ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                    )}
+                    <span>{categoryFeedback.text}</span>
+                  </div>
+                )}
 
                 {/* Sugestões de categoria Shopee */}
                 {targetPlatform === "shopee" &&

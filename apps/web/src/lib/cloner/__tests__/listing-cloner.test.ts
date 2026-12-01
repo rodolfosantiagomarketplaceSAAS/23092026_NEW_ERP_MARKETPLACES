@@ -83,6 +83,22 @@ test("formatMercadoLivreApiError traduz causas tecnicas do ML em mensagem aciona
   assert.equal(parsed.details.length, 1);
 });
 
+test("formatMercadoLivreApiError traduz 403 PolicyAgent UNAUTHORIZED com passos acionaveis", () => {
+  const parsed = formatMercadoLivreApiError(
+    {
+      message: "At least one policy returned UNAUTHORIZED.",
+      error: "forbidden",
+      status: 403,
+      blocked_by: "PolicyAgent",
+    },
+    403
+  );
+
+  assert.equal(parsed.code, "ml_policy_unauthorized");
+  assert.ok(parsed.message.includes("PolicyAgent: UNAUTHORIZED"));
+  assert.equal(parsed.details.length, 3);
+});
+
 test("clonePublishRequestSchema valida payload completo de clonagem com seguranca", () => {
   const valid = clonePublishRequestSchema.safeParse({
     source_listing_id: "MLB4964711303",

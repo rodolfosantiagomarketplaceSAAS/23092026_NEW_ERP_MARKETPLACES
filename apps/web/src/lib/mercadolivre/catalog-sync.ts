@@ -504,6 +504,8 @@ export async function fetchAllSellerItemIds(
     let offset = 0;
     const limit = 100;
     let useScan = true;
+    let expectedTotalForStatus = 0;
+    const statusIds = new Set<string>();
 
     while (uniqueIds.size < maxFetch) {
       let searchUrl = "";
@@ -521,30 +523,52 @@ export async function fetchAllSellerItemIds(
         if (searchRes.status === 401 || searchRes.status === 403) {
           return { itemIds: Array.from(uniqueIds), authFailedStatus: searchRes.status };
         }
-        if (useScan && !scrollId) {
+        // Se o scan falhar em qualquer página (ex: scroll_id expirado), faz fallback para offset
+        if (useScan) {
           useScan = false;
+          offset = 0;
           continue;
         }
         break;
       }
 
       const searchData = await searchRes.json();
+      const pagingTotal = Number(searchData.paging?.total || 0);
+      if (pagingTotal > expectedTotalForStatus) {
+        expectedTotalForStatus = pagingTotal;
+      }
+
       const results: string[] = Array.isArray(searchData.results) ? searchData.results : [];
-      if (results.length === 0) break;
+      if (results.length === 0) {
+        // Se o scan parou antes de trazer todos os itens reportados em paging.total, completa via offset
+        if (useScan && expectedTotalForStatus > statusIds.size && expectedTotalForStatus <= 1000) {
+          useScan = false;
+          offset = 0;
+          continue;
+        }
+        break;
+      }
 
       for (const id of results) {
         if (id && typeof id === "string") {
           uniqueIds.add(id);
+          statusIds.add(id);
         }
       }
 
       if (useScan) {
         scrollId = searchData.scroll_id || null;
-        if (!scrollId) break;
+        if (!scrollId) {
+          if (expectedTotalForStatus > statusIds.size && expectedTotalForStatus <= 1000) {
+            useScan = false;
+            offset = 0;
+            continue;
+          }
+          break;
+        }
       } else {
-        const total = Number(searchData.paging?.total || 0);
         offset += 50;
-        if (offset >= total || offset >= 1000 || results.length < 50) {
+        if (offset >= expectedTotalForStatus || offset >= 1000 || results.length < 50) {
           break;
         }
       }
@@ -566,14 +590,29 @@ export async function fetchItemsMultiget(
   const chunkResults = await runWithConcurrency(chunks, 4, async (chunk) => {
     const url = `${ML_API_BASE}/items?ids=${chunk.join(",")}&include_attributes=all`;
     const res = await fetchMlWithRetry(url, accessToken);
-    if (!res.ok) return [] as MlItemRaw[];
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data)) {
+        return data
+          .filter((w: { code?: number; body?: MlItemRaw }) => w.code === 200 && Boolean(w.body?.id))
+          .map((w: { body: MlItemRaw }) => w.body);
+      }
+    }
 
-    const data = await res.json();
-    if (!Array.isArray(data)) return [] as MlItemRaw[];
-
-    return data
-      .filter((w: { code?: number; body?: MlItemRaw }) => w.code === 200 && Boolean(w.body?.id))
-      .map((w: { body: MlItemRaw }) => w.body);
+    // Fallback seguro: se um lote multiget de 20 falhar, busca individualmente para não perder anúncios da loja
+    const recovered: MlItemRaw[] = [];
+    for (const itemId of chunk) {
+      const singleRes = await fetchMlWithRetry(
+        `${ML_API_BASE}/items/${encodeURIComponent(itemId)}?include_attributes=all`,
+        accessToken,
+        1
+      ).catch(() => null);
+      if (singleRes && singleRes.ok) {
+        const itemBody = (await singleRes.json().catch(() => null)) as MlItemRaw | null;
+        if (itemBody?.id) recovered.push(itemBody);
+      }
+    }
+    return recovered;
   });
 
   return chunkResults.flat();

@@ -259,16 +259,31 @@ export async function buildListingClonePreview(
   let draft: UnifiedListingDraft;
 
   if (sourcePlatform === "mercadolivre") {
-    const sourceToken = sourceAccount
-      ? await getActiveMarketplaceToken("mercadolivre", scope, sourceAccount.seller_id).catch(
-          () => null
-        )
-      : null;
+    const otherMlAccount = integrations.find(
+      (a) =>
+        a.platform === "mercadolivre" &&
+        a.status === "online" &&
+        a.id !== sourceAccount?.id
+    );
+
+    const [sourceToken, fallbackToken] = await Promise.all([
+      sourceAccount
+        ? getActiveMarketplaceToken("mercadolivre", scope, sourceAccount.seller_id).catch(
+            () => null
+          )
+        : Promise.resolve(null),
+      otherMlAccount
+        ? getActiveMarketplaceToken("mercadolivre", scope, otherMlAccount.seller_id).catch(
+            () => null
+          )
+        : Promise.resolve(null),
+    ]);
 
     try {
       draft = await fetchMercadoLivreSourceDraft({
         itemId: normalizedListingId,
         sourceAccessToken: sourceToken,
+        fallbackAccessToken: fallbackToken,
         sourceAccountId: sourceAccount?.id ?? null,
         sourceSellerId: sourceAccount?.seller_id ?? null,
         sourceStoreName: sourceAccount?.account_name ?? null,
@@ -352,6 +367,23 @@ export async function buildListingClonePreview(
       targetStoreName: selectedTarget?.account_name ?? null,
       accessToken: targetToken,
     });
+
+    // Diagnóstico proativo de escopo OAuth (write): avisa antes de clicar em Publicar se o token for somente leitura
+    if (selectedTarget) {
+      const admin = createSupabaseAdminClient();
+      const { data: scopeRow } = await admin
+        .from("marketplace_integrations")
+        .select("scopes")
+        .eq("id", selectedTarget.id)
+        .maybeSingle();
+
+      const rawScopes = typeof scopeRow?.scopes === "string" ? scopeRow.scopes.toLowerCase() : "";
+      if (rawScopes && !rawScopes.includes("write")) {
+        validation.warnings.unshift(
+          `Atenção: o token atual da loja "${selectedTarget.account_name}" não possui permissão de escrita (write). Ative "Leitura e Escrita" em Publicação e sincronização no Mercado Livre DevCenter e clique em "Reconectar" em Configurações antes de publicar.`
+        );
+      }
+    }
   } else {
     const [rawShopeeMeta, shopeeToken] = await Promise.all([
       resolveShopeeRawMetadata(scope, selectedTarget.id),
