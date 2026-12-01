@@ -22,6 +22,31 @@ import { CatalogoWorkspaceClient } from "@/components/catalogo/CatalogoWorkspace
 
 export const dynamic = "force-dynamic";
 
+const PAGE_SIZE = 1000;
+const MAX_FETCH_ROWS = 20000;
+
+async function fetchAllPaginatedRows<T>(
+  buildPageQuery: (
+    from: number,
+    to: number
+  ) => PromiseLike<{ data: T[] | null; error: { message?: string; code?: string } | null }>
+): Promise<{ data: T[]; error: { message?: string; code?: string } | null }> {
+  const allRows: T[] = [];
+  for (let from = 0; from < MAX_FETCH_ROWS; from += PAGE_SIZE) {
+    const to = from + PAGE_SIZE - 1;
+    const { data, error } = await buildPageQuery(from, to);
+    if (error) {
+      return { data: allRows, error };
+    }
+    const batch = Array.isArray(data) ? data : [];
+    allRows.push(...batch);
+    if (batch.length < PAGE_SIZE) {
+      break;
+    }
+  }
+  return { data: allRows, error: null };
+}
+
 function mapMirrorRowToMyListingItem(
   m: Record<string, unknown>,
   accountNameByKey: Map<string, string>
@@ -159,39 +184,55 @@ export default async function CatalogoPage() {
     }
 
     const [familiesRes, variationsRes, optionsRes, mirrorRes] = await Promise.all([
-      applyTenantFilter(
+      fetchAllPaginatedRows<MlFamilyDbRow>((from, to) =>
+        applyTenantFilter(
+          supabase
+            .from("ml_families")
+            .select(
+              "family_id, seller_id, is_official_family_id, title, thumbnail_url, status, last_synced_at"
+            )
+            .neq("status", "closed")
+            .order("title", { ascending: true })
+            .order("family_id", { ascending: true })
+            .range(from, to),
+          ctx
+        )
+      ),
+      fetchAllPaginatedRows<MlVariationDbRow>((from, to) =>
+        applyTenantFilter(
+          supabase
+            .from("ml_variations")
+            .select(
+              "user_product_id, family_id, seller_id, variation_name, sku, thumbnail_url, available_quantity, mlbs_list, last_synced_at"
+            )
+            .order("user_product_id", { ascending: true })
+            .range(from, to),
+          ctx
+        )
+      ),
+      fetchAllPaginatedRows<MlSaleOptionDbRow>((from, to) =>
+        applyTenantFilter(
+          supabase
+            .from("ml_sale_options")
+            .select(
+              "item_id, user_product_id, family_id, seller_id, title, category_id, listing_type_id, catalog_listing, catalog_product_id, has_wholesale, base_price, promo_price, active_price, sale_fee_amount, sale_fee_pct, shipping_cost_amount, free_shipping, shipping_mode_label, shipping_logistic_type, net_receive_amount, visits_7d, sales_7d, sales_30d, sold_quantity, conversion_rate_7d, health_score, pending_goals_count, recommendation_title, recommendation_action, status, sub_status, permalink, thumbnail_url, last_synced_at"
+            )
+            .neq("status", "closed")
+            .order("item_id", { ascending: true })
+            .range(from, to),
+          ctx
+        )
+      ),
+      fetchAllPaginatedRows<Record<string, unknown>>((from, to) =>
         supabase
-          .from("ml_families")
-          .select(
-            "family_id, seller_id, is_official_family_id, title, thumbnail_url, status, last_synced_at"
-          )
+          .from("my_listings")
+          .select("*, products (sku, cost_price)")
+          .eq("user_id", ctx.userId)
           .neq("status", "closed")
-          .order("title", { ascending: true }),
-        ctx
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: true })
+          .range(from, to)
       ),
-      applyTenantFilter(
-        supabase
-          .from("ml_variations")
-          .select(
-            "user_product_id, family_id, seller_id, variation_name, sku, thumbnail_url, available_quantity, mlbs_list, last_synced_at"
-          ),
-        ctx
-      ),
-      applyTenantFilter(
-        supabase
-          .from("ml_sale_options")
-          .select(
-            "item_id, user_product_id, family_id, seller_id, title, category_id, listing_type_id, catalog_listing, catalog_product_id, has_wholesale, base_price, promo_price, active_price, sale_fee_amount, sale_fee_pct, shipping_cost_amount, free_shipping, shipping_mode_label, shipping_logistic_type, net_receive_amount, visits_7d, sales_7d, sales_30d, sold_quantity, conversion_rate_7d, health_score, pending_goals_count, recommendation_title, recommendation_action, status, sub_status, permalink, thumbnail_url, last_synced_at"
-          )
-          .neq("status", "closed"),
-        ctx
-      ),
-      supabase
-        .from("my_listings")
-        .select("*, products (sku, cost_price)")
-        .eq("user_id", ctx.userId)
-        .neq("status", "closed")
-        .order("created_at", { ascending: false }),
     ]);
 
     const normalizedSellerIds = new Set<string>();

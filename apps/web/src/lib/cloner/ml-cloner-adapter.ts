@@ -262,6 +262,26 @@ export function formatMercadoLivreApiError(payload: any, httpStatus?: number): {
     }
   }
 
+  const rawMessage =
+    typeof payload.message === "string" ? payload.message.trim() : "";
+  const isPolicyUnauthorized =
+    httpStatus === 403 ||
+    String(payload.blocked_by || "").toLowerCase() === "policyagent" ||
+    rawMessage.toLowerCase().includes("policy returned unauthorized");
+
+  if (isPolicyUnauthorized) {
+    return {
+      code: "ml_policy_unauthorized",
+      message:
+        "Permissão de escrita bloqueada pelo Mercado Livre (PolicyAgent: UNAUTHORIZED).",
+      details: [
+        "1. No Mercado Livre DevCenter (Minhas Aplicações → Editar App → Publicação e sincronização), habilite 'Leitura e Escrita' e salve.",
+        "2. Depois, acesse 'Configurações & APIs' neste ERP e clique em 'Reconectar' na loja destino para gerar um novo token com escopo de escrita (write).",
+        "3. Confirme também se a conta destino possui endereço/dados fiscais ativos no Mercado Livre para publicar anúncios.",
+      ],
+    };
+  }
+
   if (httpStatus === 401 || code === "invalid_token" || code === "unauthorized") {
     return {
       code: "invalid_token",
@@ -273,8 +293,8 @@ export function formatMercadoLivreApiError(payload: any, httpStatus?: number): {
 
   const baseMessage =
     details[0] ||
-    (typeof payload.message === "string" && payload.message.trim()
-      ? payload.message.trim()
+    (rawMessage
+      ? rawMessage
       : "O Mercado Livre recusou a publicação do anúncio. Revise os campos destacados.");
 
   return {
@@ -284,9 +304,82 @@ export function formatMercadoLivreApiError(payload: any, httpStatus?: number): {
   };
 }
 
+function stripHtmlToPlainText(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n\n")
+    .replace(/<\/li>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function extractDescriptionText(data: any): string {
+  if (!data) return "";
+  if (Array.isArray(data)) {
+    for (const entry of data) {
+      const candidate = extractDescriptionText(entry);
+      if (candidate) return candidate;
+    }
+    return "";
+  }
+  if (typeof data.plain_text === "string" && data.plain_text.trim()) {
+    return data.plain_text.trim();
+  }
+  if (typeof data.text === "string" && data.text.trim()) {
+    return stripHtmlToPlainText(data.text);
+  }
+  return "";
+}
+
+async function fetchMercadoLivreDescriptionResilient(params: {
+  itemId: string;
+  parentItemId?: string | null;
+  sourceAccessToken?: string | null;
+  fallbackAccessToken?: string | null;
+}): Promise<string> {
+  const candidateTokens: Array<string | null> = [];
+  if (params.sourceAccessToken) candidateTokens.push(params.sourceAccessToken);
+  if (
+    params.fallbackAccessToken &&
+    params.fallbackAccessToken !== params.sourceAccessToken
+  ) {
+    candidateTokens.push(params.fallbackAccessToken);
+  }
+  candidateTokens.push(null);
+
+  const candidatePaths = [
+    `/items/${encodeURIComponent(params.itemId)}/description`,
+    `/items/${encodeURIComponent(params.itemId)}/descriptions`,
+  ];
+  if (params.parentItemId && params.parentItemId !== params.itemId) {
+    candidatePaths.push(`/items/${encodeURIComponent(params.parentItemId)}/description`);
+  }
+
+  for (const path of candidatePaths) {
+    for (const token of candidateTokens) {
+      const res = await mlGetJson<any>(path, token);
+      if (res.ok && res.data) {
+        const text = extractDescriptionText(res.data);
+        if (text) return text;
+      }
+      // Se 404 explícito na rota atual, pula para o próximo path candidato
+      if (res.status === 404) break;
+    }
+  }
+
+  return "";
+}
+
 export async function fetchMercadoLivreSourceDraft(params: {
   itemId: string;
   sourceAccessToken?: string | null;
+  fallbackAccessToken?: string | null;
   sourceAccountId?: string | null;
   sourceSellerId?: string | null;
   sourceStoreName?: string | null;
@@ -300,8 +393,14 @@ export async function fetchMercadoLivreSourceDraft(params: {
     params.sourceAccessToken
   );
 
-  // Caso o token de outra conta retorne 403 num endpoint público, faz fallback sem header
-  if (!itemRes.ok && params.sourceAccessToken && (itemRes.status === 401 || itemRes.status === 403)) {
+  // Caso o token da conta falhe, tenta fallback com outro token online e depois público
+  if (!itemRes.ok && params.fallbackAccessToken && params.fallbackAccessToken !== params.sourceAccessToken) {
+    itemRes = await mlGetJson<Record<string, any>>(
+      `/items/${encodeURIComponent(normalizedId)}?include_attributes=all`,
+      params.fallbackAccessToken
+    );
+  }
+  if (!itemRes.ok && (params.sourceAccessToken || params.fallbackAccessToken)) {
     itemRes = await mlGetJson<Record<string, any>>(
       `/items/${encodeURIComponent(normalizedId)}?include_attributes=all`,
       null
@@ -316,18 +415,13 @@ export async function fetchMercadoLivreSourceDraft(params: {
   }
 
   const item = itemRes.data;
-  const [descRes, catRes] = await Promise.all([
-    mlGetJson<{ plain_text?: string; text?: string }>(
-      `/items/${encodeURIComponent(normalizedId)}/description`,
-      params.sourceAccessToken
-    ).then((r) =>
-      !r.ok && params.sourceAccessToken
-        ? mlGetJson<{ plain_text?: string; text?: string }>(
-            `/items/${encodeURIComponent(normalizedId)}/description`,
-            null
-          )
-        : r
-    ),
+  const [plainDescription, catRes] = await Promise.all([
+    fetchMercadoLivreDescriptionResilient({
+      itemId: normalizedId,
+      parentItemId: item.parent_item_id ? String(item.parent_item_id) : null,
+      sourceAccessToken: params.sourceAccessToken,
+      fallbackAccessToken: params.fallbackAccessToken,
+    }),
     item.category_id
       ? mlGetJson<{ id?: string; name?: string }>(
           `/categories/${encodeURIComponent(String(item.category_id))}`,
@@ -380,7 +474,6 @@ export async function fetchMercadoLivreSourceDraft(params: {
 
   const basePrice = Number(item.base_price || item.price || 0);
   const availableQty = Math.max(1, Number(item.available_quantity || 1));
-  const plainDescription = String(descRes.data?.plain_text || "").trim();
 
   return {
     source_platform: "mercadolivre",
@@ -445,15 +538,26 @@ export async function validateMercadoLivreTargetCategory(params: {
     mlGetJson<Array<Record<string, any>>>(
       `/categories/${encodeURIComponent(cleanCategoryId)}/attributes`,
       params.accessToken ?? null
+    ).then((r) =>
+      !r.ok && params.accessToken
+        ? mlGetJson<Array<Record<string, any>>>(
+            `/categories/${encodeURIComponent(cleanCategoryId)}/attributes`,
+            null
+          )
+        : r
     ),
   ]);
 
   const categoryName = catInfoRes.data?.name ? String(catInfoRes.data.name) : null;
   const rawCategoryAttrs = Array.isArray(catAttrsRes.data) ? catAttrsRes.data : [];
 
-  if (!catAttrsRes.ok) {
+  if (!catInfoRes.ok && catInfoRes.status === 404) {
     warnings.push(
-      `Não foi possível consultar os atributos da categoria ${cleanCategoryId} no momento.`
+      `Categoria ${cleanCategoryId} não encontrada no Mercado Livre. Verifique se o código MLB da categoria está correto.`
+    );
+  } else if (!catAttrsRes.ok) {
+    warnings.push(
+      `Não foi possível consultar os atributos da categoria ${cleanCategoryId} no momento (HTTP ${catAttrsRes.status}).`
     );
   }
 
@@ -627,11 +731,11 @@ export async function publishMercadoLivreClone(params: {
     pictures: safePictures.map((source) => ({ source })),
     attributes: Array.from(attrMap.values()),
     ...(cleanSaleTerms.length > 0 ? { sale_terms: cleanSaleTerms } : {}),
-    ...(params.free_shipping !== undefined
+    ...(params.free_shipping === true
       ? {
           shipping: {
             mode: "me2",
-            free_shipping: Boolean(params.free_shipping),
+            free_shipping: true,
           },
         }
       : {}),
