@@ -2,6 +2,7 @@
 
 import React, { useState, useMemo } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Tag,
   ExternalLink,
@@ -37,6 +38,7 @@ import { ErpListingLinkBadge } from "@/components/produtos/ErpListingLinkBadge";
 import { LinkListingModal } from "@/components/produtos/LinkListingModal";
 import { ProductDetailDrawer } from "@/components/produtos/ProductDetailDrawer";
 import type { ErpListingLink, ErpProductWithSummary } from "@/types/erp-products";
+import { MultiStoreCloneDrawer, type CloneSourceTrigger } from "./MultiStoreCloneDrawer";
 
 export type { MyListingItem };
 
@@ -302,7 +304,9 @@ export function MyListingsTable({
   const [expandedExtraOptions, setExpandedExtraOptions] = useState<Record<string, boolean>>({});
 
   // Vínculos ERP (Produtos, Kits & Bobinas PPF)
+  const router = useRouter();
   const erpLinks = useErpListingLinks();
+  const [cloneSourceState, setCloneSourceState] = useState<CloneSourceTrigger | null>(null);
   const [erpDetailState, setErpDetailState] = useState<{
     product: ErpProductWithSummary;
     qty: number;
@@ -1125,14 +1129,35 @@ export function MyListingsTable({
                                 </div>
                               </>
                             )}
-                            <Link
-                              href={`/inteligencia?q=${encodeURIComponent(
-                                family.familyTitle
-                              )}`}
-                              className="inline-flex items-center gap-1 mt-1.5 text-[10.5px] font-semibold text-[#3483FA] hover:underline"
-                            >
-                              <span>Comparar Buybox →</span>
-                            </Link>
+                            <div className="flex flex-wrap items-center gap-2.5 mt-1.5">
+                              <Link
+                                href={`/inteligencia?q=${encodeURIComponent(
+                                  family.familyTitle
+                                )}`}
+                                className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#3483FA] hover:underline"
+                              >
+                                <span>Comparar Buybox →</span>
+                              </Link>
+                              {family.variations[0]?.sellingOptions[0] && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCloneSourceState({
+                                      externalId:
+                                        family.variations[0].sellingOptions[0].externalId,
+                                      sellerId: family.sellerId ?? null,
+                                      platform: family.platform ?? "mercadolivre",
+                                      title: family.familyTitle,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 hover:text-[#3483FA] cursor-pointer"
+                                  title="Clonar / Duplicar anúncio para outra loja conectada"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>Clonar Anúncio</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -1534,7 +1559,7 @@ export function MyListingsTable({
                                           </>
                                         )}
 
-                                        <div className="mt-2 flex items-center gap-2">
+                                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
                                           <a
                                             href={opt.permalink}
                                             target="_blank"
@@ -1546,6 +1571,23 @@ export function MyListingsTable({
                                             </span>
                                             <ExternalLink className="w-2.5 h-2.5" />
                                           </a>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setCloneSourceState({
+                                                externalId: opt.externalId,
+                                                sellerId: family.sellerId ?? null,
+                                                platform: family.platform ?? "mercadolivre",
+                                                title:
+                                                  variation.variationName || family.familyTitle,
+                                              })
+                                            }
+                                            className="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-sky-50 hover:border-sky-300 text-slate-700 hover:text-[#3483FA] font-semibold text-[10.5px] inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                            title="Clonar / Duplicar este anúncio em outra loja conectada"
+                                          >
+                                            <Copy className="w-2.5 h-2.5 text-[#3483FA]" />
+                                            <span>Clonar</span>
+                                          </button>
                                         </div>
 
                                         {/* Botão "Ver mais X opção de venda" quando houver 3+ MLBs na mesma variação */}
@@ -1619,6 +1661,16 @@ export function MyListingsTable({
         quantityMultiplier={erpDetailState?.qty ?? 1}
         contextLabel={erpDetailState?.contextLabel}
         onClose={() => setErpDetailState(null)}
+      />
+
+      <MultiStoreCloneDrawer
+        open={Boolean(cloneSourceState)}
+        source={cloneSourceState}
+        onClose={() => setCloneSourceState(null)}
+        onPublished={() => {
+          erpLinks.refresh();
+          router.refresh();
+        }}
       />
     </div>
   );
