@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Header } from "@/components/layout/Header";
 import {
+  Building2,
   CheckCircle2,
   Database,
   FileSpreadsheet,
@@ -13,8 +14,9 @@ import {
 import type { InsumosOverviewResponse } from "@/types/insumos";
 import { InsumosLotsTab } from "./InsumosLotsTab";
 import { ProductBomTab } from "./ProductBomTab";
+import { InsumosSuppliersTab } from "./InsumosSuppliersTab";
 
-type ActiveModuleTab = "insumos_lotes" | "ficha_tecnica";
+type ActiveModuleTab = "insumos_lotes" | "ficha_tecnica" | "fornecedores";
 
 export function InsumosBomWorkspace() {
   const [activeTab, setActiveTab] = useState<ActiveModuleTab>("insumos_lotes");
@@ -101,6 +103,24 @@ export function InsumosBomWorkspace() {
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("fornecedores")}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded text-xs font-bold transition-colors ${
+                activeTab === "fornecedores"
+                  ? "bg-[#0F172A] text-white shadow-2xs"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <Building2 className="w-4 h-4 text-amber-500" />
+              <span>Fornecedores</span>
+              {overview && (
+                <span className="px-1.5 py-0.2 rounded bg-slate-200 text-slate-800 text-[10px] font-mono">
+                  {overview.fullSuppliers?.length ?? overview.suppliers.length}
+                </span>
+              )}
+            </button>
           </div>
 
           <button
@@ -155,9 +175,16 @@ export function InsumosBomWorkspace() {
                 onRefresh={fetchOverview}
                 onShowToast={showToast}
               />
-            ) : (
+            ) : activeTab === "ficha_tecnica" ? (
               <ProductBomTab
                 overview={overview}
+                onRefresh={fetchOverview}
+                onShowToast={showToast}
+              />
+            ) : (
+              <InsumosSuppliersTab
+                suppliers={overview.fullSuppliers ?? []}
+                batches={overview.batches}
                 onRefresh={fetchOverview}
                 onShowToast={showToast}
               />

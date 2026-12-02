@@ -7,6 +7,7 @@ import {
   findCurrentFifoBatch,
   round2,
 } from "@/lib/insumos/unit-conversions";
+import type { ErpSupplier } from "@/types/erp-products";
 import type {
   InsumosOverviewResponse,
   InsumosSupplierOption,
@@ -52,8 +53,7 @@ export async function GET() {
         applyTenantFilter(
           admin
             .from("erp_suppliers")
-            .select("id, trade_name, code")
-            .eq("active", true)
+            .select("*")
             .order("trade_name", { ascending: true }),
           ctx
         ),
@@ -104,6 +104,7 @@ export async function GET() {
         recipes: [],
         listings: [],
         suppliers: [],
+        fullSuppliers: [],
         alerts: {
           belowMinStockCount: 0,
           lowBatchBalanceCount: 0,
@@ -341,9 +342,17 @@ export async function GET() {
       (a, b) => b.sold_quantity - a.sold_quantity || a.title.localeCompare(b.title)
     );
 
-    const suppliers: InsumosSupplierOption[] = !suppliersRes.error
-      ? ((suppliersRes.data ?? []) as InsumosSupplierOption[])
+    const fullSuppliers: ErpSupplier[] = !suppliersRes.error
+      ? ((suppliersRes.data ?? []) as ErpSupplier[])
       : [];
+
+    const suppliers: InsumosSupplierOption[] = fullSuppliers
+      .filter((s) => s.active)
+      .map((s) => ({
+        id: s.id,
+        trade_name: s.trade_name,
+        code: s.code,
+      }));
 
     // KPIs & Alertas Operacionais
     const activeMaterials = materials.filter((m) => m.ativo);
@@ -399,6 +408,7 @@ export async function GET() {
       recipes,
       listings,
       suppliers,
+      fullSuppliers,
       alerts: {
         belowMinStockCount,
         lowBatchBalanceCount,

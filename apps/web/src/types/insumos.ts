@@ -1,3 +1,5 @@
+import type { ErpSupplier } from "./erp-products";
+
 export type RawMaterialCategory =
   | "bobina_area"
   | "filamento_peso"
@@ -221,6 +223,7 @@ export interface InsumosOverviewResponse {
   recipes: ProductRecipe[];
   listings: ListingBomCandidate[];
   suppliers: InsumosSupplierOption[];
+  fullSuppliers: ErpSupplier[];
   alerts: {
     belowMinStockCount: number;
     lowBatchBalanceCount: number; // Lotes ativos com < 15% de saldo

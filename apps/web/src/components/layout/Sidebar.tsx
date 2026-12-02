@@ -23,7 +23,6 @@ import {
   UserCheck,
   Download,
   Wallet,
-  Package,
   Layers,
 } from "lucide-react";
 import {
@@ -115,16 +114,10 @@ function SidebarContent() {
       badge: null,
     },
     {
-      label: "Cadastro Produtos, Kits e Fornecedores",
-      href: "/produtos",
-      icon: Package,
-      badge: "ERP",
-    },
-    {
-      label: "Insumos, Lotes & BOM",
+      label: "Insumos, Lotes, BOM & Fornecedores",
       href: "/insumos",
       icon: Layers,
-      badge: "PEPS",
+      badge: "ERP",
     },
     {
       label: "Gestão de Vendas & Repasse",
