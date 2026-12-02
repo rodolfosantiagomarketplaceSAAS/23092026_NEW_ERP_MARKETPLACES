@@ -24,6 +24,7 @@ import {
   Download,
   Wallet,
   Package,
+  Layers,
 } from "lucide-react";
 import {
   getCurrentUserProfileAndOrg,
@@ -118,6 +119,12 @@ function SidebarContent() {
       href: "/produtos",
       icon: Package,
       badge: "ERP",
+    },
+    {
+      label: "Insumos, Lotes & BOM",
+      href: "/insumos",
+      icon: Layers,
+      badge: "PEPS",
     },
     {
       label: "Gestão de Vendas & Repasse",
