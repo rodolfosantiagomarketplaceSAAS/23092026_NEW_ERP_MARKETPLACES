@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthContext } from "@/lib/auth/context";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
-import { applyTenantFilter } from "@/lib/mercadolivre/tenant-scope";
+import {
+  applyTenantFilter,
+  isMissingColumnError,
+} from "@/lib/mercadolivre/tenant-scope";
 import {
   createRawMaterialSchema,
   updateRawMaterialSchema,
@@ -28,30 +31,51 @@ export async function POST(request: NextRequest) {
   const admin = createSupabaseAdminClient();
 
   try {
-    const { data: createdMaterial, error: matErr } = await admin
+    const baseInsert: Record<string, unknown> = {
+      organization_id: ctx.organizationId,
+      user_id: ctx.userId,
+      codigo: materialFields.codigo?.trim() || null,
+      nome: materialFields.nome.trim(),
+      categoria: materialFields.categoria,
+      unidade_base: materialFields.unidade_base,
+      cost_bucket: materialFields.cost_bucket,
+      largura_padrao_cm: materialFields.largura_padrao_cm ?? null,
+      comprimento_padrao_m: materialFields.comprimento_padrao_m ?? null,
+      peso_padrao_g: materialFields.peso_padrao_g ?? null,
+      perda_padrao_pct: materialFields.perda_padrao_pct ?? 0,
+      estoque_minimo_alerta: materialFields.estoque_minimo_alerta ?? 0,
+      notas: materialFields.notas ?? null,
+      ativo: materialFields.ativo ?? true,
+    };
+
+    let insertRes = await admin
       .from("raw_materials")
       .insert({
-        organization_id: ctx.organizationId,
-        user_id: ctx.userId,
-        codigo: materialFields.codigo?.trim() || null,
-        nome: materialFields.nome.trim(),
-        categoria: materialFields.categoria,
-        unidade_base: materialFields.unidade_base,
-        cost_bucket: materialFields.cost_bucket,
-        largura_padrao_cm: materialFields.largura_padrao_cm ?? null,
-        comprimento_padrao_m: materialFields.comprimento_padrao_m ?? null,
-        peso_padrao_g: materialFields.peso_padrao_g ?? null,
-        perda_padrao_pct: materialFields.perda_padrao_pct ?? 0,
-        estoque_minimo_alerta: materialFields.estoque_minimo_alerta ?? 0,
-        notas: materialFields.notas ?? null,
-        ativo: materialFields.ativo ?? true,
+        ...baseInsert,
+        subcategoria: materialFields.subcategoria?.trim() || null,
+        volume_padrao_ml: materialFields.volume_padrao_ml ?? null,
       })
       .select("*")
       .single();
 
-    if (matErr || !createdMaterial) {
-      throw new Error(matErr?.message || "Falha ao cadastrar insumo.");
+    if (insertRes.error && isMissingColumnError(insertRes.error)) {
+      insertRes = await admin
+        .from("raw_materials")
+        .insert(baseInsert)
+        .select("*")
+        .single();
     }
+
+    if (insertRes.error || !insertRes.data) {
+      if (insertRes.error?.code === "23514") {
+        throw new Error(
+          "Execute a migration complementar 20261202120000 no SQL Editor do Supabase para liberar as novas categorias/unidades (ml, L, rolos lineares e outros)."
+        );
+      }
+      throw new Error(insertRes.error?.message || "Falha ao cadastrar insumo.");
+    }
+
+    const createdMaterial = insertRes.data;
 
     if (initial_batch) {
       const qtyAtual =
@@ -77,7 +101,9 @@ export async function POST(request: NextRequest) {
       });
 
       if (batchErr) {
-        throw new Error(`Insumo criado, mas falhou ao registrar lote inicial: ${batchErr.message}`);
+        throw new Error(
+          `Insumo criado, mas falhou ao registrar lote inicial: ${batchErr.message}`
+        );
       }
     }
 
@@ -103,20 +129,35 @@ export async function PATCH(request: NextRequest) {
     );
   }
 
-  const { id, ...updates } = parsed.data;
+  const { id, subcategoria, volume_padrao_ml, ...restUpdates } = parsed.data;
   const admin = createSupabaseAdminClient();
 
   try {
-    const { data, error } = await applyTenantFilter(
-      admin.from("raw_materials").update(updates).eq("id", id).select("*"),
+    let updateRes = await applyTenantFilter(
+      admin
+        .from("raw_materials")
+        .update({
+          ...restUpdates,
+          ...(subcategoria !== undefined ? { subcategoria } : {}),
+          ...(volume_padrao_ml !== undefined ? { volume_padrao_ml } : {}),
+        })
+        .eq("id", id)
+        .select("*"),
       ctx
     ).single();
 
-    if (error || !data) {
-      throw new Error(error?.message || "Insumo não encontrado.");
+    if (updateRes.error && isMissingColumnError(updateRes.error)) {
+      updateRes = await applyTenantFilter(
+        admin.from("raw_materials").update(restUpdates).eq("id", id).select("*"),
+        ctx
+      ).single();
     }
 
-    return NextResponse.json({ success: true, material: data });
+    if (updateRes.error || !updateRes.data) {
+      throw new Error(updateRes.error?.message || "Insumo não encontrado.");
+    }
+
+    return NextResponse.json({ success: true, material: updateRes.data });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Erro ao atualizar insumo.";
     return NextResponse.json({ success: false, error: msg }, { status: 500 });
@@ -137,7 +178,6 @@ export async function DELETE(request: NextRequest) {
   const admin = createSupabaseAdminClient();
 
   try {
-    // Tenta excluir fisicamente se não houver lotes/consumos vinculados; caso contrário, inativa com segurança
     const { error: delErr } = await applyTenantFilter(
       admin.from("raw_materials").delete().eq("id", id),
       ctx

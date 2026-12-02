@@ -14,11 +14,14 @@ import {
   Pencil,
   Plus,
   Search,
+  SlidersHorizontal,
+  Trash2,
   Wallet,
 } from "lucide-react";
 import type {
   InsumosOverviewResponse,
   InsumosSupplierOption,
+  MaterialBatch,
   RawMaterial,
   RawMaterialCategory,
 } from "@/types/insumos";
@@ -31,6 +34,7 @@ import {
 import { RawMaterialFormModal } from "./RawMaterialFormModal";
 import { MaterialBatchPurchaseModal } from "./MaterialBatchPurchaseModal";
 import { BatchTraceabilityDrawer } from "./BatchTraceabilityDrawer";
+import { BatchEditAdjustModal } from "./BatchEditAdjustModal";
 
 interface InsumosLotsTabProps {
   overview: InsumosOverviewResponse;
@@ -62,6 +66,11 @@ export function InsumosLotsTab({
   const [purchaseModalOpen, setPurchaseModalOpen] = useState(false);
   const [purchasePreselected, setPurchasePreselected] = useState<RawMaterial | null>(null);
 
+  const [adjustTarget, setAdjustTarget] = useState<{
+    batch: MaterialBatch;
+    material: RawMaterial;
+  } | null>(null);
+
   const [traceBatchId, setTraceBatchId] = useState<string | null>(null);
   const [importingLegacy, setImportingLegacy] = useState(false);
 
@@ -88,6 +97,7 @@ export function InsumosLotsTab({
       if (!q) return true;
       return (
         m.nome.toLowerCase().includes(q) ||
+        (m.subcategoria || "").toLowerCase().includes(q) ||
         (m.codigo || "").toLowerCase().includes(q) ||
         (m.batches ?? []).some(
           (b) =>
@@ -119,9 +129,48 @@ export function InsumosLotsTab({
     }
   }
 
+  async function handleDeleteMaterial(mat: RawMaterial) {
+    if (
+      !window.confirm(
+        `Deseja remover/inativar o insumo "${mat.nome}"? (Históricos de vendas anteriores permanecem preservados)`
+      )
+    ) {
+      return;
+    }
+    const res = await fetch(`/api/insumos/materials?id=${mat.id}`, {
+      method: "DELETE",
+    });
+    const json = await res.json();
+    if (res.ok && json.success) {
+      onShowToast(json.message || "Insumo removido com sucesso.");
+      onRefresh();
+    } else {
+      onShowToast(json.error || "Erro ao remover insumo.");
+    }
+  }
+
+  async function handleDeleteBatch(batch: MaterialBatch) {
+    if (
+      !window.confirm(
+        `Deseja remover ou arquivar o lote "${batch.codigo_lote}"?`
+      )
+    ) {
+      return;
+    }
+    const res = await fetch(`/api/insumos/batches?id=${batch.id}`, {
+      method: "DELETE",
+    });
+    const json = await res.json();
+    if (res.ok && json.success) {
+      onShowToast(json.message || "Lote removido com sucesso.");
+      onRefresh();
+    } else {
+      onShowToast(json.error || "Erro ao remover lote.");
+    }
+  }
+
   return (
     <div className="space-y-4">
-      {/* Banner opcional 1-clique para importar bobinas PPF já existentes em `/produtos` */}
       {overview.legacyPpfCount > 0 && (
         <div className="bg-white border border-sky-200 rounded p-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs">
@@ -131,7 +180,7 @@ export function InsumosLotsTab({
                 Detectamos {overview.legacyPpfCount} bobina(s) PPF no cadastro anterior.
               </span>{" "}
               <span className="text-slate-600">
-                Deseja copiá-las automaticamente (com seus lotes e saldos convertidos para mm²/m²) sem alterar a tela antiga?
+                Deseja copiá-las automaticamente (com seus lotes e saldos convertidos para metros/m²) em 1 clique?
               </span>
             </div>
           </div>
@@ -146,7 +195,7 @@ export function InsumosLotsTab({
             ) : (
               <Download className="w-3.5 h-3.5" />
             )}
-            Importar Bobinas & Lotes Atuais
+            Importar Bobinas &amp; Lotes Atuais
           </button>
         </div>
       )}
@@ -194,7 +243,7 @@ export function InsumosLotsTab({
           }`}
         >
           <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            <span>Bobinas / Rolos &lt; 15% Saldo</span>
+            <span>Lotes / Bobinas &lt; 15% Saldo</span>
             <Layers
               className={`w-4 h-4 ${
                 overview.alerts.lowBatchBalanceCount > 0 ? "text-rose-600" : "text-slate-300"
@@ -257,14 +306,14 @@ export function InsumosLotsTab({
         </div>
       </div>
 
-      {/* Barra de Filtros e Ações Rápidas */}
+      {/* Barra de Filtros Dinâmicos e Ações Rápidas */}
       <div className="bg-white border border-slate-200 rounded p-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
           <div className="relative flex-1 max-w-xs">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
             <input
               type="text"
-              placeholder="Buscar insumo, código, lote ou fornecedor..."
+              placeholder="Buscar insumo, subcategoria, código ou lote..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full pl-8 pr-2.5 py-1.5 border border-slate-300 rounded text-xs focus:outline-none focus:border-sky-600"
@@ -275,15 +324,20 @@ export function InsumosLotsTab({
             {[
               { id: "all" as const, label: "Todos" },
               { id: "bobina_area" as const, label: "Bobinas / Área" },
-              { id: "filamento_peso" as const, label: "Filamentos 3D" },
-              { id: "embalagem_unidade" as const, label: "Embalagens & Kits" },
+              { id: "filamento_peso" as const, label: "Filamentos & Peso" },
+              { id: "liquido_volume" as const, label: "Líquidos (ml/L)" },
+              { id: "rolo_linear" as const, label: "Fitas & Bolha (m)" },
+              { id: "embalagem_unidade" as const, label: "Caixas & Emb." },
+              { id: "acessorio_kit" as const, label: "Acessórios" },
+              { id: "impressao_etiqueta" as const, label: "Impressão" },
+              { id: "outros" as const, label: "Outros" },
               { id: "alerts" as const, label: "Com Alerta" },
             ].map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setCatFilter(tab.id)}
-                className={`px-2.5 py-1 rounded font-semibold transition-colors ${
+                className={`px-2 py-1 rounded font-semibold transition-colors ${
                   catFilter === tab.id
                     ? "bg-[#0F172A] text-white"
                     : "bg-slate-100 text-slate-600 hover:bg-slate-200"
@@ -301,7 +355,7 @@ export function InsumosLotsTab({
               onChange={(e) => setShowExhaustedBatches(e.target.checked)}
               className="rounded border-slate-300 text-sky-600"
             />
-            <span>Mostrar lotes esgotados</span>
+            <span>Mostrar esgotados</span>
           </label>
         </div>
 
@@ -333,7 +387,7 @@ export function InsumosLotsTab({
         </div>
       </div>
 
-      {/* Lista de Insumos e Lotes PEPS com Barras Visuais de Consumo */}
+      {/* Lista de Insumos e Lotes PEPS */}
       {filteredMaterials.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded p-10 text-center space-y-2.5">
           <Box className="w-8 h-8 text-slate-300 mx-auto" />
@@ -343,7 +397,7 @@ export function InsumosLotsTab({
               : "Nenhum insumo encontrado para o filtro atual"}
           </div>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Cadastre suas bobinas de PPF (`m²`/`mm²`), filamentos 3D (`gramas`) e embalagens/acessórios (`un`/`cm`) para controlar lotes PEPS e custos reais nas vendas.
+            Cadastre bobinas PPF, filamentos 3D, soluções líquidas (ml/L), fitas/plástico bolha (m), caixas, espátulas, etiquetas ou qualquer outro tipo de insumo.
           </p>
           {overview.materials.length === 0 && (
             <button
@@ -383,7 +437,6 @@ export function InsumosLotsTab({
                     : "border-slate-200"
                 }`}
               >
-                {/* Cabeçalho do Insumo */}
                 <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
@@ -394,7 +447,7 @@ export function InsumosLotsTab({
                         </span>
                       )}
                       <span className="px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-800 text-[10px] font-semibold">
-                        {getCategoryLabel(mat.categoria)}
+                        {getCategoryLabel(mat.categoria, mat.subcategoria)}
                       </span>
                       <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px]">
                         {getCostBucketLabel(mat.cost_bucket)}
@@ -404,7 +457,7 @@ export function InsumosLotsTab({
                           <AlertTriangle className="w-3 h-3" />
                           Abaixo do Mínimo (
                           {formatBaseQuantity(mat.estoque_minimo_alerta, mat.unidade_base, {
-                            compact: true,
+                            larguraCm: mat.largura_padrao_cm,
                           })}
                           )
                         </span>
@@ -465,10 +518,17 @@ export function InsumosLotsTab({
                     >
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteMaterial(mat)}
+                      className="p-1.5 rounded border border-slate-200 bg-white hover:border-rose-300 hover:text-rose-600 text-slate-400"
+                      title="Remover / inativar insumo"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
 
-                {/* Lista de Lotes do Insumo */}
                 {visibleBatches.length === 0 ? (
                   <div className="px-4 py-3 text-[11px] text-slate-500 flex items-center justify-between">
                     <span>
@@ -510,7 +570,6 @@ export function InsumosLotsTab({
                               : ""
                           }`}
                         >
-                          {/* Identificação e Posição na Fila PEPS */}
                           <div className="min-w-[230px] space-y-0.5">
                             <div className="flex items-center gap-2">
                               <span className="font-mono font-bold text-slate-900">
@@ -555,7 +614,6 @@ export function InsumosLotsTab({
                             </div>
                           </div>
 
-                          {/* Barra Visual de Progresso do Lote/Bobina/Rolo */}
                           <div className="flex-1 max-w-md space-y-1 tabular-nums">
                             <div className="flex items-center justify-between text-[11px] font-mono">
                               <span className="font-semibold text-slate-800">
@@ -584,16 +642,25 @@ export function InsumosLotsTab({
                             </div>
                           </div>
 
-                          {/* Resumo de Pedidos e Botão Rastrear Lote */}
-                          <div className="flex items-center justify-end gap-3 shrink-0 font-mono tabular-nums">
-                            <div className="text-right text-[10px]">
+                          <div className="flex items-center justify-end gap-2 shrink-0 font-mono tabular-nums">
+                            <div className="text-right text-[10px] mr-1">
                               <div className="font-bold text-slate-700">
                                 {batch.pedidos_atendidos_count} pedido(s)
                               </div>
                               <div className="text-slate-500">
-                                Consumido: {formatBRL(batch.custo_consumido_acumulado)}
+                                {formatBRL(batch.custo_consumido_acumulado)}
                               </div>
                             </div>
+
+                            <button
+                              type="button"
+                              onClick={() => setAdjustTarget({ batch, material: mat })}
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded border border-slate-300 bg-white hover:border-amber-500 hover:text-amber-800 text-[11px] font-sans font-semibold text-slate-700 transition-colors"
+                              title="Baixar perda/retalho ou editar dados da compra deste lote"
+                            >
+                              <SlidersHorizontal className="w-3 h-3 text-amber-600" />
+                              Ajustar
+                            </button>
 
                             <button
                               type="button"
@@ -601,7 +668,16 @@ export function InsumosLotsTab({
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 bg-white hover:border-sky-600 hover:text-sky-700 text-[11px] font-sans font-semibold text-slate-700 transition-colors"
                             >
                               <Activity className="w-3.5 h-3.5 text-sky-600" />
-                              Rastrear Lote
+                              Rastrear
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteBatch(batch)}
+                              className="p-1.5 rounded border border-slate-200 bg-white hover:border-rose-300 hover:text-rose-600 text-slate-400"
+                              title="Remover / arquivar lote"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </div>
@@ -638,6 +714,18 @@ export function InsumosLotsTab({
         onClose={() => setPurchaseModalOpen(false)}
         onSaved={() => {
           onShowToast("Novo lote registrado na fila PEPS com sucesso!");
+          onRefresh();
+        }}
+      />
+
+      <BatchEditAdjustModal
+        open={Boolean(adjustTarget)}
+        batch={adjustTarget?.batch ?? null}
+        material={adjustTarget?.material ?? null}
+        suppliers={suppliers}
+        onClose={() => setAdjustTarget(null)}
+        onSaved={() => {
+          onShowToast("Lote ajustado/atualizado com sucesso!");
           onRefresh();
         }}
       />

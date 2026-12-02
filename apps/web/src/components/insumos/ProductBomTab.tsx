@@ -5,9 +5,12 @@ import {
   CheckCircle2,
   Copy,
   FileSpreadsheet,
+  Loader2,
   Pencil,
+  Play,
   Plus,
   Search,
+  Store,
   Trash2,
 } from "lucide-react";
 import type {
@@ -35,10 +38,13 @@ function formatBRL(v: number): string {
 interface UnifiedBomRow {
   rowKey: string;
   platform: "mercadolivre" | "shopee" | "universal";
+  store_key: string | null;
+  store_name: string;
   external_listing_id: string | null;
   sku: string | null;
+  variation_name: string | null;
+  channel_label: string | null;
   title: string;
-  store_name: string;
   thumbnail_url: string | null;
   price: number;
   net_receive_estimate: number;
@@ -57,9 +63,20 @@ export function ProductBomTab({
   onShowToast,
 }: ProductBomTabProps) {
   const [search, setSearch] = useState("");
+  const [storeFilter, setStoreFilter] = useState<string>("all");
   const [filterMode, setFilterMode] = useState<
     "all" | "with_bom" | "without_bom" | "low_margin"
   >("all");
+
+  // Reprocessamento rápido de vendas recentes por período
+  const [periodFrom, setPeriodFrom] = useState(() => {
+    const d = new Date(Date.now() - 6 * 86400000);
+    return d.toISOString().slice(0, 10);
+  });
+  const [periodTo, setPeriodTo] = useState(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [applyingPeriod, setApplyingPeriod] = useState(false);
 
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
   const [editingRecipe, setEditingRecipe] = useState<ProductRecipe | null>(null);
@@ -106,10 +123,13 @@ export function ProductBomTab({
       rows.push({
         rowKey: `listing:${l.platform}:${l.external_listing_id}`,
         platform: l.platform,
+        store_key: l.store_key,
+        store_name: l.store_name,
         external_listing_id: l.external_listing_id,
         sku: l.sku ?? matched?.sku ?? null,
+        variation_name: l.variation_name,
+        channel_label: l.channel_label,
         title: l.title,
-        store_name: l.store_name,
         thumbnail_url: l.thumbnail_url,
         price: l.price,
         net_receive_estimate: l.net_receive_estimate,
@@ -123,7 +143,6 @@ export function ProductBomTab({
       });
     }
 
-    // Inclui receitas avulsas (ex: por SKU universal ou anúncio ainda não sincronizado)
     for (const r of overview.recipes) {
       if (matchedRecipeIds.has(r.id)) continue;
       const price = Number(r.preco_venda_referencia ?? 0);
@@ -135,19 +154,22 @@ export function ProductBomTab({
       rows.push({
         rowKey: `recipe:${r.id}`,
         platform: r.platform,
-        external_listing_id: r.external_listing_id,
-        sku: r.sku,
-        title:
-          r.titulo_anuncio_snapshot ||
-          r.external_listing_id ||
-          r.sku ||
-          "Ficha Técnica por SKU",
+        store_key: null,
         store_name:
           r.platform === "shopee"
             ? "Shopee"
             : r.platform === "universal"
             ? "Universal SKU"
             : "Mercado Livre",
+        external_listing_id: r.external_listing_id,
+        sku: r.sku,
+        variation_name: null,
+        channel_label: null,
+        title:
+          r.titulo_anuncio_snapshot ||
+          r.external_listing_id ||
+          r.sku ||
+          "Ficha Técnica por SKU",
         thumbnail_url: null,
         price,
         net_receive_estimate: net,
@@ -167,6 +189,7 @@ export function ProductBomTab({
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return unifiedRows.filter((row) => {
+      if (storeFilter !== "all" && row.store_key !== storeFilter) return false;
       if (filterMode === "with_bom" && !row.recipe) return false;
       if (filterMode === "without_bom" && row.recipe) return false;
       if (
@@ -180,10 +203,11 @@ export function ProductBomTab({
       return (
         row.title.toLowerCase().includes(q) ||
         (row.external_listing_id || "").toLowerCase().includes(q) ||
-        (row.sku || "").toLowerCase().includes(q)
+        (row.sku || "").toLowerCase().includes(q) ||
+        (row.variation_name || "").toLowerCase().includes(q)
       );
     });
-  }, [unifiedRows, search, filterMode]);
+  }, [unifiedRows, search, storeFilter, filterMode]);
 
   async function handleDeleteRecipe(recipe: ProductRecipe) {
     if (!window.confirm("Deseja remover a Ficha Técnica deste anúncio/SKU?")) return;
@@ -197,16 +221,114 @@ export function ProductBomTab({
     }
   }
 
+  async function handleApplyBomToPeriod() {
+    setApplyingPeriod(true);
+    try {
+      const res = await fetch("/api/insumos/consumptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "apply_period",
+          date_from: periodFrom,
+          date_to: periodTo,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || "Erro ao aplicar BOM nas vendas do período.");
+      }
+      const c = json.result?.consumed_orders ?? 0;
+      const a = json.result?.already_processed_orders ?? 0;
+      onShowToast(
+        `Processamento concluído: ${c} venda(s) apurada(s) com PEPS (${a} já estavam baixadas).`
+      );
+      onRefresh();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : "Erro ao processar período.");
+    } finally {
+      setApplyingPeriod(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
-      {/* Barra de Busca, Filtros e Nova Receita */}
+      {/* Barra de Filtro Multi-Loja + Aplicação Rápida em Vendas Recentes */}
+      <div className="bg-white border border-slate-200 rounded p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 mr-1">
+            <Store className="w-3.5 h-3.5 text-sky-600" />
+            Loja:
+          </span>
+          <button
+            type="button"
+            onClick={() => setStoreFilter("all")}
+            className={`px-2.5 py-1 rounded text-[11px] font-semibold ${
+              storeFilter === "all"
+                ? "bg-sky-600 text-white"
+                : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+            }`}
+          >
+            Todas as Lojas
+          </button>
+          {(overview.stores ?? []).map((st) => (
+            <button
+              key={st.store_key}
+              type="button"
+              onClick={() => setStoreFilter(st.store_key)}
+              className={`px-2.5 py-1 rounded text-[11px] font-semibold ${
+                storeFilter === st.store_key
+                  ? "bg-sky-600 text-white"
+                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+              }`}
+            >
+              {st.account_name}
+            </button>
+          ))}
+        </div>
+
+        {/* Aplicar BOM retroativamente nas vendas de um período (idempotente) */}
+        <div className="flex flex-wrap items-center gap-1.5 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+          <span className="text-[10px] font-bold text-slate-600">
+            Apurar Vendas do Período:
+          </span>
+          <input
+            type="date"
+            value={periodFrom}
+            onChange={(e) => setPeriodFrom(e.target.value)}
+            className="px-1.5 py-0.5 bg-white border border-slate-300 rounded font-mono text-[11px]"
+          />
+          <span className="text-slate-400">a</span>
+          <input
+            type="date"
+            value={periodTo}
+            onChange={(e) => setPeriodTo(e.target.value)}
+            className="px-1.5 py-0.5 bg-white border border-slate-300 rounded font-mono text-[11px]"
+          />
+          <button
+            type="button"
+            disabled={applyingPeriod || overview.recipes.length === 0}
+            onClick={handleApplyBomToPeriod}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-bold"
+            title="Aplica as Fichas Técnicas ativas nas vendas válidas deste intervalo sem duplicar pedidos já baixados"
+          >
+            {applyingPeriod ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <Play className="w-3 h-3" />
+            )}
+            Aplicar BOM
+          </button>
+        </div>
+      </div>
+
+      {/* Barra de Busca, Status e Nova Receita */}
       <div className="bg-white border border-slate-200 rounded p-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
           <div className="relative flex-1 max-w-xs">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
             <input
               type="text"
-              placeholder="Buscar anúncio, MLB, ID Shopee ou SKU..."
+              placeholder="Buscar anúncio, variação, MLB, ID Shopee ou SKU..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full pl-8 pr-2.5 py-1.5 border border-slate-300 rounded text-xs focus:outline-none focus:border-sky-600"
@@ -253,13 +375,13 @@ export function ProductBomTab({
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-bold"
         >
           <Plus className="w-3.5 h-3.5" />
-          + Nova Ficha Técnica (SKU / MLB)
+          + Nova Ficha Técnica (Busca / SKU)
         </button>
       </div>
 
       {overview.materials.length === 0 && (
         <div className="bg-amber-50 border border-amber-200 rounded p-3 text-xs text-amber-900 font-medium">
-          Cadastre primeiro seus insumos (Bobinas, Filamentos, Caixas/Kits) na aba{" "}
+          Cadastre primeiro seus insumos na aba{" "}
           <strong>Insumos &amp; Lotes</strong> para montar as Fichas Técnicas dos anúncios.
         </div>
       )}
@@ -269,7 +391,7 @@ export function ProductBomTab({
         <table className="w-full text-left border-collapse text-xs min-w-[1050px] tabular-nums">
           <thead>
             <tr className="bg-slate-900 text-slate-200 uppercase text-[10px] font-bold tracking-wider">
-              <th className="py-2.5 px-3 min-w-[290px]">Anúncio / SKU</th>
+              <th className="py-2.5 px-3 min-w-[300px]">Anúncio / Variação / SKU</th>
               <th className="py-2.5 px-3 min-w-[280px]">
                 Composição da Ficha Técnica (1 un vendida)
               </th>
@@ -289,9 +411,8 @@ export function ProductBomTab({
                 </td>
               </tr>
             ) : (
-              filteredRows.slice(0, 250).map((row) => (
+              filteredRows.slice(0, 300).map((row) => (
                 <tr key={row.rowKey} className="hover:bg-slate-50/90 transition-colors">
-                  {/* Anúncio / SKU */}
                   <td className="py-2.5 px-3 align-top">
                     <div className="flex items-start gap-2.5">
                       {row.thumbnail_url ? (
@@ -325,18 +446,27 @@ export function ProductBomTab({
                           >
                             {row.store_name}
                           </span>
+                          {row.channel_label && (
+                            <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-sans font-semibold text-[9px]">
+                              {row.channel_label}
+                            </span>
+                          )}
                           {row.external_listing_id && (
                             <span className="font-bold text-slate-700">
                               {row.external_listing_id}
                             </span>
                           )}
-                          {row.sku && <span>SKU: {row.sku}</span>}
+                          {row.variation_name && (
+                            <span className="text-sky-800 font-sans font-semibold">
+                              • {row.variation_name}
+                            </span>
+                          )}
+                          {row.sku && <span>• SKU: {row.sku}</span>}
                         </div>
                       </div>
                     </div>
                   </td>
 
-                  {/* Composição resumida */}
                   <td className="py-2.5 px-3 align-top">
                     {row.recipe ? (
                       <div className="flex flex-wrap gap-1">
@@ -372,7 +502,6 @@ export function ProductBomTab({
                     )}
                   </td>
 
-                  {/* Preço Venda */}
                   <td className="py-2.5 px-3 text-right align-top font-mono whitespace-nowrap">
                     {row.price > 0 ? (
                       <>
@@ -388,7 +517,6 @@ export function ProductBomTab({
                     )}
                   </td>
 
-                  {/* Custo Total Insumos PEPS */}
                   <td className="py-2.5 px-3 text-right align-top font-mono whitespace-nowrap">
                     {row.recipe ? (
                       <div>
@@ -405,7 +533,6 @@ export function ProductBomTab({
                     )}
                   </td>
 
-                  {/* Lucro & Margem Líquida Estimada */}
                   <td className="py-2.5 px-3 text-right align-top font-mono whitespace-nowrap">
                     {row.recipe && row.price > 0 ? (
                       <div>
@@ -435,7 +562,6 @@ export function ProductBomTab({
                     )}
                   </td>
 
-                  {/* Ações */}
                   <td className="py-2.5 px-3 text-right align-top whitespace-nowrap">
                     <div className="inline-flex items-center gap-1">
                       {row.recipe ? (
@@ -500,6 +626,7 @@ export function ProductBomTab({
         open={recipeModalOpen}
         materials={overview.materials}
         existingRecipes={overview.recipes}
+        listings={overview.listings}
         editingRecipe={editingRecipe}
         targetListing={targetListing}
         onClose={() => setRecipeModalOpen(false)}

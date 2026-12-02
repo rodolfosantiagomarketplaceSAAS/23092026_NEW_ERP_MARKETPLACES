@@ -39,6 +39,10 @@ import { LinkListingModal } from "@/components/produtos/LinkListingModal";
 import { ProductDetailDrawer } from "@/components/produtos/ProductDetailDrawer";
 import type { ErpListingLink, ErpProductWithSummary } from "@/types/erp-products";
 import { MultiStoreCloneDrawer, type CloneSourceTrigger } from "./MultiStoreCloneDrawer";
+import { useBomRecipes } from "@/hooks/useBomRecipes";
+import { BomListingBadge } from "@/components/insumos/BomListingBadge";
+import { ProductRecipeModal } from "@/components/insumos/ProductRecipeModal";
+import type { ListingBomCandidate, ProductRecipe } from "@/types/insumos";
 
 export type { MyListingItem };
 
@@ -303,9 +307,14 @@ export function MyListingsTable({
   // Controle de "Ver mais opções de venda" quando uma variação possui > 2 opções (ex: Clássico + Premium + Catálogo)
   const [expandedExtraOptions, setExpandedExtraOptions] = useState<Record<string, boolean>>({});
 
-  // Vínculos ERP (Produtos, Kits & Bobinas PPF)
+  // Vínculos ERP (Produtos, Kits & Bobinas PPF) + Ficha Técnica Unificada (BOM PEPS)
   const router = useRouter();
   const erpLinks = useErpListingLinks();
+  const bomRecipes = useBomRecipes();
+  const [bomModalState, setBomModalState] = useState<{
+    editingRecipe: ProductRecipe | null;
+    targetListing: ListingBomCandidate;
+  } | null>(null);
   const [cloneSourceState, setCloneSourceState] = useState<CloneSourceTrigger | null>(null);
   const [erpDetailState, setErpDetailState] = useState<{
     product: ErpProductWithSummary;
@@ -1291,13 +1300,83 @@ export function MyListingsTable({
                                               ))}
                                             </div>
 
-                                            {/* Vínculo ERP (Produto / Kit / Consumo Bobina PPF) */}
-                                            {erpLinks.schemaReady && variation.mlbIds[0] && (() => {
-                                              const primaryMlb = variation.mlbIds[0].externalId.toUpperCase();
-                                              const matchedLink =
-                                                variation.mlbIds
-                                                  .map((m) => erpLinks.linkByExternalId.get(m.externalId.toUpperCase()))
-                                                  .find(Boolean) ?? null;
+                                            {/* Vínculo Ficha Técnica (BOM PEPS) ou Legado ERP */}
+                                            {variation.mlbIds[0] && (() => {
+                                              const allVarMlbs = variation.mlbIds.map((m) =>
+                                                m.externalId.toUpperCase()
+                                              );
+                                              const primaryMlb = allVarMlbs[0];
+                                              const siblingMlbs = allVarMlbs.slice(1);
+                                              const cleanVarSku =
+                                                variation.sku && variation.sku !== "SEM-SKU"
+                                                  ? variation.sku
+                                                  : null;
+                                              const matchedBom = bomRecipes.schemaReady
+                                                ? bomRecipes.findRecipe(allVarMlbs, cleanVarSku)
+                                                : null;
+                                              const matchedLink = erpLinks.schemaReady
+                                                ? variation.mlbIds
+                                                    .map((m) =>
+                                                      erpLinks.linkByExternalId.get(
+                                                        m.externalId.toUpperCase()
+                                                      )
+                                                    )
+                                                    .find(Boolean) ?? null
+                                                : null;
+
+                                              if (bomRecipes.schemaReady && (matchedBom || !matchedLink)) {
+                                                return (
+                                                  <BomListingBadge
+                                                    recipe={matchedBom}
+                                                    onClick={() =>
+                                                      setBomModalState({
+                                                        editingRecipe: matchedBom,
+                                                        targetListing: {
+                                                          external_listing_id: primaryMlb,
+                                                          platform:
+                                                            family.platform === "shopee"
+                                                              ? "shopee"
+                                                              : "mercadolivre",
+                                                          store_key: family.storeKey || null,
+                                                          store_name:
+                                                            family.storeName || "Mercado Livre",
+                                                          sku: cleanVarSku,
+                                                          variation_name:
+                                                            variation.variationName || null,
+                                                          channel_label:
+                                                            opt.channelLabel || null,
+                                                          sibling_listing_ids: siblingMlbs,
+                                                          title:
+                                                            variation.variationName ||
+                                                            family.familyTitle ||
+                                                            primaryMlb,
+                                                          thumbnail_url:
+                                                            variation.thumbnail ||
+                                                            family.thumbnail ||
+                                                            null,
+                                                          price: Number(opt.price || 0),
+                                                          sale_fee_amount: Number(
+                                                            opt.saleFeeAmount || 0
+                                                          ),
+                                                          shipping_cost: Number(
+                                                            opt.shippingCost || 0
+                                                          ),
+                                                          net_receive_estimate: Number(
+                                                            opt.netAmount || 0
+                                                          ),
+                                                          available_quantity: Number(
+                                                            variation.stock || 0
+                                                          ),
+                                                          sold_quantity: Number(opt.sold || 0),
+                                                          status: opt.status || "active",
+                                                        },
+                                                      })
+                                                    }
+                                                  />
+                                                );
+                                              }
+
+                                              if (!erpLinks.schemaReady) return null;
                                               return (
                                                 <ErpListingLinkBadge
                                                   link={matchedLink}
@@ -1305,17 +1384,26 @@ export function MyListingsTable({
                                                     setErpDetailState({
                                                       product: prod,
                                                       qty,
-                                                      contextLabel: `Anúncio ${matchedLink?.external_listing_id || primaryMlb}`,
+                                                      contextLabel: `Anúncio ${
+                                                        matchedLink?.external_listing_id ||
+                                                        primaryMlb
+                                                      }`,
                                                     })
                                                   }
                                                   onLinkClick={() =>
                                                     setErpLinkModalState({
                                                       initialListing: {
                                                         platform: "mercadolivre",
-                                                        external_listing_id: matchedLink?.external_listing_id || primaryMlb,
-                                                        listing_sku: variation.sku && variation.sku !== "SEM-SKU" ? variation.sku : null,
-                                                        listing_title: variation.variationName || primaryMlb,
-                                                        listing_thumbnail: variation.thumbnail || family.thumbnail || null,
+                                                        external_listing_id:
+                                                          matchedLink?.external_listing_id ||
+                                                          primaryMlb,
+                                                        listing_sku: cleanVarSku,
+                                                        listing_title:
+                                                          variation.variationName || primaryMlb,
+                                                        listing_thumbnail:
+                                                          variation.thumbnail ||
+                                                          family.thumbnail ||
+                                                          null,
                                                       },
                                                       existingLink: matchedLink,
                                                     })
@@ -1669,6 +1757,20 @@ export function MyListingsTable({
         onClose={() => setCloneSourceState(null)}
         onPublished={() => {
           erpLinks.refresh();
+          bomRecipes.refresh();
+          router.refresh();
+        }}
+      />
+
+      <ProductRecipeModal
+        open={Boolean(bomModalState)}
+        materials={bomRecipes.materials}
+        existingRecipes={bomRecipes.recipes}
+        editingRecipe={bomModalState?.editingRecipe ?? null}
+        targetListing={bomModalState?.targetListing ?? null}
+        onClose={() => setBomModalState(null)}
+        onSaved={() => {
+          bomRecipes.refresh();
           router.refresh();
         }}
       />

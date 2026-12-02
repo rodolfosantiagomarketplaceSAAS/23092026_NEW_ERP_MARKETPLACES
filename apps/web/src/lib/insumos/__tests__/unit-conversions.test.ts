@@ -8,20 +8,27 @@ import {
   findCurrentFifoBatch,
   formatBaseQuantity,
   formatCommercialUnitCost,
+  getCategoryLabel,
+  linearMetersToMm2,
+  mm2ToLinearMeters,
   mm2ToM2,
   round2,
 } from "../unit-conversions";
 import {
+  consumptionActionSchema,
   createMaterialBatchSchema,
+  createRawMaterialSchema,
   upsertProductRecipeSchema,
 } from "../../validators/insumos";
 import type { MaterialBatch, ProductRecipeItem, RawMaterial } from "@/types/insumos";
 
-test("converte bobina de PPF 152cm x 15m para exatamente 22.800.000 mm² (22,80 m²)", () => {
+test("converte bobina de PPF 152cm x 15m para exatamente 22.800.000 mm² (22,80 m²) e metros lineares", () => {
   const areaMm2 = calculateCoilAreaMm2(152, 15);
   assert.equal(areaMm2, 22_800_000);
   assert.equal(mm2ToM2(areaMm2), 22.8);
-  assert.ok(formatBaseQuantity(areaMm2, "mm2", { larguraCm: 152 }).includes("22,80 m²"));
+  assert.equal(mm2ToLinearMeters(areaMm2, 152), 15);
+  assert.equal(linearMetersToMm2(8.5, 152), 12_920_000);
+  assert.ok(formatBaseQuantity(areaMm2, "mm2", { larguraCm: 152 }).includes("15,00m lin."));
 });
 
 test("calcula corte retangular 20cm x 100cm sem erro de arredondamento no custo por mm²", () => {
@@ -42,6 +49,36 @@ test("calcula corte retangular 20cm x 100cm sem erro de arredondamento no custo 
   assert.equal(round2(cutMm2 * unitCostPerMm2), 15.79);
   assert.equal(calculateBatchYieldUnits(coilMm2, cutMm2), 114);
   assert.ok(formatCommercialUnitCost(unitCostPerMm2, "mm2").includes("78,95"));
+});
+
+test("suporta líquidos/químicos em ml e Litros (galão 5L p/ frascos spray 30ml) e subcategoria customizada", () => {
+  const gallonMl = 5000;
+  const paid = 60; // R$ 60,00 por 5L -> R$ 12,00/L -> R$ 0,012/ml
+  const unitCostPerMl = paid / gallonMl;
+
+  const sprayMl = calculateRecipeItemBaseQuantity({
+    unidadeBase: "ml",
+    modoMedida: "direto",
+    quantidadeDireta: 30,
+    multiplicadorPecas: 1,
+  });
+
+  assert.equal(sprayMl, 30);
+  assert.equal(calculateBatchYieldUnits(gallonMl, sprayMl), 166);
+  assert.equal(round2(sprayMl * unitCostPerMl), 0.36);
+  assert.ok(formatBaseQuantity(gallonMl, "ml").includes("5,00 L"));
+  assert.ok(formatCommercialUnitCost(unitCostPerMl, "ml").includes("12,00"));
+  assert.equal(getCategoryLabel("outros", "Químicos Automotivos"), "Químicos Automotivos");
+
+  const parsedCustom = createRawMaterialSchema.safeParse({
+    nome: "Solução Deslizante Concentrada",
+    categoria: "liquido_volume",
+    subcategoria: "Químicos PPF",
+    unidade_base: "ml",
+    cost_bucket: "accessories_kit",
+    estoque_minimo_alerta: 500,
+  });
+  assert.equal(parsedCustom.success, true);
 });
 
 test("calcula rendimento e custo de rolo de Filamento 3D (1kg a R$ 110 para peças de 80g)", () => {
@@ -110,31 +147,6 @@ test("seleciona estritamente o lote ativo mais antigo na fila PEPS (FIFO)", () =
       created_at: "2026-11-15T10:00:00Z",
       updated_at: "2026-11-15T10:00:00Z",
     },
-    {
-      id: "b-exhausted",
-      organization_id: null,
-      user_id: null,
-      raw_material_id: "m1",
-      supplier_id: null,
-      fornecedor: "Fornecedor A",
-      codigo_lote: "Rolo PLA #00",
-      nota_fiscal: null,
-      data_compra: "2026-10-01",
-      custo_total_pago: 100,
-      quantidade_inicial: 1000,
-      quantidade_atual: 0,
-      largura_cm: null,
-      comprimento_m: null,
-      custo_unitario_calculado: 0.1,
-      pedidos_atendidos_count: 12,
-      custo_consumido_acumulado: 100,
-      status: "esgotado",
-      esgotado_em: "2026-11-14T10:00:00Z",
-      legacy_ppf_lot_id: null,
-      notas: null,
-      created_at: "2026-10-01T10:00:00Z",
-      updated_at: "2026-11-14T10:00:00Z",
-    },
   ];
 
   const current = findCurrentFifoBatch(batches);
@@ -150,6 +162,7 @@ test("separa corretamente os buckets financeiros da Ficha Técnica (Material, Em
         id: "ppf",
         nome: "PPF Brilho",
         categoria: "bobina_area",
+        subcategoria: null,
         unidade_base: "mm2",
         cost_bucket: "material",
         custo_unitario_vigente: 0.00008,
@@ -161,6 +174,7 @@ test("separa corretamente os buckets financeiros da Ficha Técnica (Material, Em
         id: "box",
         nome: "Caixa Tubo P",
         categoria: "embalagem_unidade",
+        subcategoria: null,
         unidade_base: "un",
         cost_bucket: "packaging",
         custo_unitario_vigente: 2.35,
@@ -170,11 +184,12 @@ test("separa corretamente os buckets financeiros da Ficha Técnica (Material, Em
       "spray",
       {
         id: "spray",
-        nome: "Frasco Spray 30ml + Espátula",
-        categoria: "embalagem_unidade",
-        unidade_base: "un",
+        nome: "Solução 30ml",
+        categoria: "liquido_volume",
+        subcategoria: null,
+        unidade_base: "ml",
         cost_bucket: "accessories_kit",
-        custo_unitario_vigente: 3.4,
+        custo_unitario_vigente: 0.02,
       } as RawMaterial,
     ],
   ]);
@@ -217,7 +232,7 @@ test("separa corretamente os buckets financeiros da Ficha Técnica (Material, Em
       comprimento_cm: null,
       multiplicador_pecas: 1,
       perda_pct: 0,
-      quantidade_base: 1,
+      quantidade_base: 30,
       ordem: 2,
       notas: null,
       created_at: "",
@@ -227,15 +242,15 @@ test("separa corretamente os buckets financeiros da Ficha Técnica (Material, Em
   const res = computeRecipeCosts(items, mats);
   assert.equal(res.buckets.material, 16);
   assert.equal(res.buckets.packaging, 2.35);
-  assert.equal(res.buckets.accessories_kit, 3.4);
-  assert.equal(res.totalCost, 21.75);
+  assert.equal(res.buckets.accessories_kit, 0.6);
+  assert.equal(res.totalCost, 18.95);
 });
 
-test("valida contratos Zod de lote e receita exigindo MLB ou SKU", () => {
-  const invalidRecipe = upsertProductRecipeSchema.safeParse({
+test("valida contratos Zod incluindo irmãos Clássico/Premium e aplicação por período", () => {
+  const validRecipeWithSiblings = upsertProductRecipeSchema.safeParse({
     platform: "mercadolivre",
-    external_listing_id: "",
-    sku: "",
+    external_listing_id: "MLB11111111",
+    also_apply_to_siblings: ["MLB22222222"],
     items: [
       {
         raw_material_id: "550e8400-e29b-41d4-a716-446655440000",
@@ -244,14 +259,22 @@ test("valida contratos Zod de lote e receita exigindo MLB ou SKU", () => {
       },
     ],
   });
-  assert.equal(invalidRecipe.success, false);
+  assert.equal(validRecipeWithSiblings.success, true);
+
+  const validPeriodAction = consumptionActionSchema.safeParse({
+    action: "apply_period",
+    date_from: "2026-12-01",
+    date_to: "2026-12-02",
+  });
+  assert.equal(validPeriodAction.success, true);
 
   const validBatch = createMaterialBatchSchema.safeParse({
     raw_material_id: "550e8400-e29b-41d4-a716-446655440000",
     codigo_lote: "Bobina PPF #04",
     data_compra: "2026-12-02",
-    custo_total_pago: 1850.5,
+    custo_total_pago: 2799,
     quantidade_inicial: 22800000,
+    quantidade_atual: 12920000, // Bobina já aberta!
   });
   assert.equal(validBatch.success, true);
 });

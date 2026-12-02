@@ -3,6 +3,10 @@ import { getAuthContext } from "@/lib/auth/context";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { applyTenantFilter, isMissingTableError } from "@/lib/mercadolivre/tenant-scope";
 import {
+  buildCanonicalStoreKey,
+  getMarketplaceIntegrations,
+} from "@/lib/services/marketplaceIntegrations";
+import {
   computeRecipeCosts,
   findCurrentFifoBatch,
   round2,
@@ -10,6 +14,7 @@ import {
 import type { ErpSupplier } from "@/types/erp-products";
 import type {
   InsumosOverviewResponse,
+  InsumosStoreOption,
   InsumosSupplierOption,
   ListingBomCandidate,
   MaterialBatch,
@@ -20,6 +25,26 @@ import type {
 
 export const dynamic = "force-dynamic";
 
+const PAGE_SIZE = 1000;
+const MAX_ROWS = 15000;
+
+async function fetchPaginated<T>(
+  buildPage: (
+    from: number,
+    to: number
+  ) => PromiseLike<{ data: T[] | null; error: { code?: string; message?: string } | null }>
+): Promise<{ data: T[]; error: { code?: string; message?: string } | null }> {
+  const rows: T[] = [];
+  for (let from = 0; from < MAX_ROWS; from += PAGE_SIZE) {
+    const { data, error } = await buildPage(from, from + PAGE_SIZE - 1);
+    if (error) return { data: rows, error };
+    const batch = Array.isArray(data) ? data : [];
+    rows.push(...batch);
+    if (batch.length < PAGE_SIZE) break;
+  }
+  return { data: rows, error: null };
+}
+
 export async function GET() {
   const ctx = await getAuthContext();
   if (!ctx) {
@@ -29,66 +54,107 @@ export async function GET() {
   const admin = createSupabaseAdminClient();
 
   try {
-    const [materialsRes, batchesRes, recipesRes, suppliersRes, legacyPpfRes, mlOptionsRes, myListingsRes] =
-      await Promise.all([
-        applyTenantFilter(
-          admin.from("raw_materials").select("*").order("nome", { ascending: true }),
-          ctx
-        ),
+    const [
+      integrations,
+      materialsRes,
+      batchesRes,
+      recipesRes,
+      suppliersRes,
+      legacyPpfRes,
+      mlVariationsRes,
+      mlOptionsRes,
+      myListingsRes,
+    ] = await Promise.all([
+      getMarketplaceIntegrations({
+        userId: ctx.userId,
+        organizationId: ctx.organizationId,
+      }).catch(() => []),
+      applyTenantFilter(
+        admin.from("raw_materials").select("*").order("nome", { ascending: true }),
+        ctx
+      ),
+      applyTenantFilter(
+        admin
+          .from("material_batches")
+          .select("*")
+          .order("data_compra", { ascending: true })
+          .order("created_at", { ascending: true }),
+        ctx
+      ),
+      applyTenantFilter(
+        admin
+          .from("product_recipes")
+          .select("*, product_recipe_items(*)")
+          .order("updated_at", { ascending: false }),
+        ctx
+      ),
+      applyTenantFilter(
+        admin
+          .from("erp_suppliers")
+          .select("*")
+          .order("trade_name", { ascending: true }),
+        ctx
+      ),
+      applyTenantFilter(
+        admin.from("erp_ppf_rolls").select("id", { count: "exact", head: true }),
+        ctx
+      ),
+      fetchPaginated<Record<string, unknown>>((from, to) =>
         applyTenantFilter(
           admin
-            .from("material_batches")
-            .select("*")
-            .order("data_compra", { ascending: true })
-            .order("created_at", { ascending: true }),
+            .from("ml_variations")
+            .select("user_product_id, seller_id, variation_name, sku, available_quantity")
+            .order("user_product_id", { ascending: true })
+            .range(from, to),
           ctx
-        ),
-        applyTenantFilter(
-          admin
-            .from("product_recipes")
-            .select("*, product_recipe_items(*)")
-            .order("updated_at", { ascending: false }),
-          ctx
-        ),
-        applyTenantFilter(
-          admin
-            .from("erp_suppliers")
-            .select("*")
-            .order("trade_name", { ascending: true }),
-          ctx
-        ),
-        applyTenantFilter(
-          admin.from("erp_ppf_rolls").select("id", { count: "exact", head: true }),
-          ctx
-        ),
+        )
+      ),
+      fetchPaginated<Record<string, unknown>>((from, to) =>
         applyTenantFilter(
           admin
             .from("ml_sale_options")
             .select(
-              "item_id, seller_id, title, active_price, base_price, sale_fee_amount, shipping_cost_amount, net_receive_amount, available_quantity, sold_quantity, status, thumbnail_url, user_product_id"
+              "item_id, user_product_id, seller_id, title, listing_type_id, active_price, base_price, sale_fee_amount, shipping_cost_amount, net_receive_amount, available_quantity, sold_quantity, status, thumbnail_url"
             )
             .neq("status", "closed")
-            .limit(3000),
+            .order("item_id", { ascending: true })
+            .range(from, to),
           ctx
-        ),
+        )
+      ),
+      fetchPaginated<Record<string, unknown>>((from, to) =>
         ctx.organizationId
           ? admin
               .from("my_listings")
               .select(
-                "external_id, platform, title, current_price, sale_fee_amount, shipping_cost, net_amount, available_quantity, sold_quantity, status, thumbnail_url, store_name, products(sku), raw_data"
+                "external_id, platform, seller_id, title, current_price, sale_fee_amount, shipping_cost, net_amount, available_quantity, sold_quantity, status, thumbnail_url, store_name, listing_type, products(sku), raw_data"
               )
               .or(`organization_id.eq.${ctx.organizationId},user_id.eq.${ctx.userId}`)
               .neq("status", "closed")
-              .limit(3000)
+              .order("external_id", { ascending: true })
+              .range(from, to)
           : admin
               .from("my_listings")
               .select(
-                "external_id, platform, title, current_price, sale_fee_amount, shipping_cost, net_amount, available_quantity, sold_quantity, status, thumbnail_url, store_name, products(sku), raw_data"
+                "external_id, platform, seller_id, title, current_price, sale_fee_amount, shipping_cost, net_amount, available_quantity, sold_quantity, status, thumbnail_url, store_name, listing_type, products(sku), raw_data"
               )
               .eq("user_id", ctx.userId)
               .neq("status", "closed")
-              .limit(3000),
-      ]);
+              .order("external_id", { ascending: true })
+              .range(from, to)
+      ),
+    ]);
+
+    const stores: InsumosStoreOption[] = integrations.map((acc) => ({
+      store_key: acc.store_key,
+      platform: acc.platform === "shopee" ? "shopee" : "mercadolivre",
+      account_name: acc.account_name,
+    }));
+
+    const accountNameByStoreKey = new Map<string, string>();
+    for (const acc of integrations) {
+      accountNameByStoreKey.set(acc.store_key, acc.account_name);
+    }
 
     if (
       isMissingTableError(materialsRes.error) ||
@@ -103,6 +169,7 @@ export async function GET() {
         batches: [],
         recipes: [],
         listings: [],
+        stores,
         suppliers: [],
         fullSuppliers: [],
         alerts: {
@@ -139,9 +206,12 @@ export async function GET() {
         custo_total_pago: Number(b.custo_total_pago || 0),
         quantidade_inicial: Number(b.quantidade_inicial || 0),
         quantidade_atual: Number(b.quantidade_atual || 0),
-        largura_cm: b.largura_cm !== null && b.largura_cm !== undefined ? Number(b.largura_cm) : null,
+        largura_cm:
+          b.largura_cm !== null && b.largura_cm !== undefined ? Number(b.largura_cm) : null,
         comprimento_m:
-          b.comprimento_m !== null && b.comprimento_m !== undefined ? Number(b.comprimento_m) : null,
+          b.comprimento_m !== null && b.comprimento_m !== undefined
+            ? Number(b.comprimento_m)
+            : null,
         custo_unitario_calculado: Number(b.custo_unitario_calculado || 0),
         pedidos_atendidos_count: Number(b.pedidos_atendidos_count || 0),
         custo_consumido_acumulado: Number(b.custo_consumido_acumulado || 0),
@@ -173,6 +243,7 @@ export async function GET() {
           codigo: (m.codigo as string | null) ?? null,
           nome: String(m.nome),
           categoria: m.categoria as RawMaterial["categoria"],
+          subcategoria: (m.subcategoria as string | null) ?? null,
           unidade_base: m.unidade_base as RawMaterial["unidade_base"],
           cost_bucket: (m.cost_bucket as RawMaterial["cost_bucket"]) || "material",
           largura_padrao_cm:
@@ -186,6 +257,10 @@ export async function GET() {
           peso_padrao_g:
             m.peso_padrao_g !== null && m.peso_padrao_g !== undefined
               ? Number(m.peso_padrao_g)
+              : null,
+          volume_padrao_ml:
+            m.volume_padrao_ml !== null && m.volume_padrao_ml !== undefined
+              ? Number(m.volume_padrao_ml)
               : null,
           perda_padrao_pct: Number(m.perda_padrao_pct || 0),
           estoque_minimo_alerta: Number(m.estoque_minimo_alerta || 0),
@@ -264,14 +339,44 @@ export async function GET() {
       }
     );
 
-    // Consolida anúncios ativos do ML e Shopee para a tela de Ficha Técnica
+    // Indexa ml_variations para enriquecer SKU, nome de variação e anúncios irmãos (Clássico + Premium)
+    const variationByUpId = new Map<
+      string,
+      { sku: string | null; variation_name: string | null; available_quantity: number }
+    >();
+    if (!mlVariationsRes.error) {
+      for (const v of mlVariationsRes.data) {
+        const upId = String(v.user_product_id || "");
+        if (!upId) continue;
+        variationByUpId.set(upId, {
+          sku: v.sku ? String(v.sku) : null,
+          variation_name: v.variation_name ? String(v.variation_name) : null,
+          available_quantity: Number(v.available_quantity || 0),
+        });
+      }
+    }
+
+    // Mapeia irmãos Clássico/Premium que compartilham o mesmo `user_product_id`
+    const itemIdsByUpId = new Map<string, string[]>();
+    if (!mlOptionsRes.error) {
+      for (const o of mlOptionsRes.data) {
+        const upId = String(o.user_product_id || "");
+        const extId = String(o.item_id || "").trim().toUpperCase();
+        if (!upId || !extId) continue;
+        const list = itemIdsByUpId.get(upId) ?? [];
+        if (!list.includes(extId)) list.push(extId);
+        itemIdsByUpId.set(upId, list);
+      }
+    }
+
     const listingMap = new Map<string, ListingBomCandidate>();
 
-    if (!myListingsRes.error && Array.isArray(myListingsRes.data)) {
-      for (const m of myListingsRes.data as Array<Record<string, unknown>>) {
+    if (!myListingsRes.error) {
+      for (const m of myListingsRes.data) {
         const extId = String(m.external_id || "").trim().toUpperCase();
         if (!extId) continue;
-        const platform = String(m.platform || "mercadolivre") === "shopee" ? "shopee" : "mercadolivre";
+        const platform =
+          String(m.platform || "mercadolivre") === "shopee" ? "shopee" : "mercadolivre";
         const key = `${platform}:${extId}`;
         const prodField = m.products as { sku?: string } | Array<{ sku?: string }> | null;
         const prod = Array.isArray(prodField) ? prodField[0] : prodField;
@@ -279,6 +384,16 @@ export async function GET() {
           m.raw_data && typeof m.raw_data === "object"
             ? (m.raw_data as Record<string, unknown>)
             : {};
+        const sellerId =
+          (m.seller_id ? String(m.seller_id) : "") ||
+          (raw.seller_id ? String(raw.seller_id) : "") ||
+          null;
+        const storeKey = sellerId ? buildCanonicalStoreKey(platform, sellerId) : null;
+        const storeName =
+          (storeKey && accountNameByStoreKey.get(storeKey)) ||
+          (m.store_name ? String(m.store_name) : "") ||
+          (platform === "shopee" ? "Shopee" : "Mercado Livre");
+
         const sku = prod?.sku || (raw.sku ? String(raw.sku) : null);
         const price = Number(m.current_price || 0);
         const fee = Number(m.sale_fee_amount ?? raw.sale_fee_amount ?? price * 0.16);
@@ -287,14 +402,25 @@ export async function GET() {
           m.net_amount !== null && m.net_amount !== undefined
             ? Number(m.net_amount)
             : round2(Math.max(0, price - fee - ship));
+        const lType = String(m.listing_type || "");
+        const channelLabel =
+          platform === "mercadolivre"
+            ? lType.includes("pro")
+              ? "Premium"
+              : "Clássico"
+            : null;
 
         listingMap.set(key, {
           external_listing_id: extId,
           platform,
+          store_key: storeKey,
+          store_name: storeName,
           sku,
+          variation_name: (raw.variation_label as string | null) ?? null,
+          channel_label: channelLabel,
+          sibling_listing_ids: [],
           title: String(m.title || extId),
           thumbnail_url: (m.thumbnail_url as string | null) ?? null,
-          store_name: String(m.store_name || (platform === "shopee" ? "Shopee" : "Mercado Livre")),
           price,
           sale_fee_amount: round2(fee),
           shipping_cost: round2(ship),
@@ -306,12 +432,27 @@ export async function GET() {
       }
     }
 
-    if (!mlOptionsRes.error && Array.isArray(mlOptionsRes.data)) {
-      for (const o of mlOptionsRes.data as Array<Record<string, unknown>>) {
+    if (!mlOptionsRes.error) {
+      for (const o of mlOptionsRes.data) {
         const extId = String(o.item_id || "").trim().toUpperCase();
         if (!extId) continue;
         const key = `mercadolivre:${extId}`;
         const existing = listingMap.get(key);
+        const sellerId = o.seller_id ? String(o.seller_id) : null;
+        const storeKey = sellerId
+          ? buildCanonicalStoreKey("mercadolivre", sellerId)
+          : existing?.store_key ?? null;
+        const storeName =
+          (storeKey && accountNameByStoreKey.get(storeKey)) ||
+          existing?.store_name ||
+          "Mercado Livre";
+
+        const upId = o.user_product_id ? String(o.user_product_id) : "";
+        const varMeta = upId ? variationByUpId.get(upId) : null;
+        const siblings = (upId ? itemIdsByUpId.get(upId) ?? [] : []).filter(
+          (id) => id !== extId
+        );
+
         const price = Number(o.active_price ?? o.base_price ?? existing?.price ?? 0);
         const fee = Number(o.sale_fee_amount ?? existing?.sale_fee_amount ?? price * 0.16);
         const ship = Number(o.shipping_cost_amount ?? existing?.shipping_cost ?? 0);
@@ -319,19 +460,30 @@ export async function GET() {
           o.net_receive_amount !== null && o.net_receive_amount !== undefined
             ? Number(o.net_receive_amount)
             : round2(Math.max(0, price - fee - ship));
+        const lType = String(o.listing_type_id || "");
+        const channelLabel = lType.includes("pro") ? "Premium" : "Clássico";
 
         listingMap.set(key, {
           external_listing_id: extId,
           platform: "mercadolivre",
-          sku: existing?.sku ?? null,
+          store_key: storeKey,
+          store_name: storeName,
+          sku: varMeta?.sku || existing?.sku || null,
+          variation_name:
+            varMeta?.variation_name && varMeta.variation_name !== "Padrão"
+              ? varMeta.variation_name
+              : existing?.variation_name ?? null,
+          channel_label: channelLabel,
+          sibling_listing_ids: siblings,
           title: String(o.title || existing?.title || extId),
           thumbnail_url: (o.thumbnail_url as string | null) ?? existing?.thumbnail_url ?? null,
-          store_name: existing?.store_name || "Mercado Livre",
           price,
           sale_fee_amount: round2(fee),
           shipping_cost: round2(ship),
           net_receive_estimate: round2(net),
-          available_quantity: Number(o.available_quantity ?? existing?.available_quantity ?? 0),
+          available_quantity: Number(
+            varMeta?.available_quantity ?? o.available_quantity ?? existing?.available_quantity ?? 0
+          ),
           sold_quantity: Number(o.sold_quantity ?? existing?.sold_quantity ?? 0),
           status: String(o.status || "active"),
         });
@@ -354,7 +506,6 @@ export async function GET() {
         code: s.code,
       }));
 
-    // KPIs & Alertas Operacionais
     const activeMaterials = materials.filter((m) => m.ativo);
     const activeBatches = rawBatches.filter(
       (b) => b.status === "ativo" && b.quantidade_atual > 0
@@ -407,6 +558,7 @@ export async function GET() {
       batches: rawBatches,
       recipes,
       listings,
+      stores,
       suppliers,
       fullSuppliers,
       alerts: {

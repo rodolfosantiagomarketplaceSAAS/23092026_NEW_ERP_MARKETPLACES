@@ -3,9 +3,14 @@ import type { ErpSupplier } from "./erp-products";
 export type RawMaterialCategory =
   | "bobina_area"
   | "filamento_peso"
-  | "embalagem_unidade";
+  | "liquido_volume"
+  | "rolo_linear"
+  | "embalagem_unidade"
+  | "acessorio_kit"
+  | "impressao_etiqueta"
+  | "outros";
 
-export type RawMaterialBaseUnit = "mm2" | "g" | "un" | "cm";
+export type RawMaterialBaseUnit = "mm2" | "g" | "ml" | "cm" | "un";
 
 export type RawMaterialCostBucket =
   | "material"
@@ -29,11 +34,13 @@ export interface RawMaterial {
   codigo: string | null;
   nome: string;
   categoria: RawMaterialCategory;
+  subcategoria: string | null;
   unidade_base: RawMaterialBaseUnit;
   cost_bucket: RawMaterialCostBucket;
   largura_padrao_cm: number | null;
   comprimento_padrao_m: number | null;
   peso_padrao_g: number | null;
+  volume_padrao_ml: number | null;
   perda_padrao_pct: number;
   estoque_minimo_alerta: number;
   saldo_total_atual: number;
@@ -195,10 +202,14 @@ export interface BatchTraceabilityDetails {
 export interface ListingBomCandidate {
   external_listing_id: string;
   platform: "mercadolivre" | "shopee";
+  store_key: string | null;
+  store_name: string;
   sku: string | null;
+  variation_name: string | null;
+  channel_label: string | null;
+  sibling_listing_ids: string[];
   title: string;
   thumbnail_url: string | null;
-  store_name: string;
   price: number;
   sale_fee_amount: number;
   shipping_cost: number;
@@ -214,6 +225,12 @@ export interface InsumosSupplierOption {
   code: string;
 }
 
+export interface InsumosStoreOption {
+  store_key: string;
+  platform: "mercadolivre" | "shopee";
+  account_name: string;
+}
+
 export interface InsumosOverviewResponse {
   success: boolean;
   schemaReady: boolean;
@@ -222,12 +239,13 @@ export interface InsumosOverviewResponse {
   batches: MaterialBatch[];
   recipes: ProductRecipe[];
   listings: ListingBomCandidate[];
+  stores: InsumosStoreOption[];
   suppliers: InsumosSupplierOption[];
   fullSuppliers: ErpSupplier[];
   alerts: {
     belowMinStockCount: number;
-    lowBatchBalanceCount: number; // Lotes ativos com < 15% de saldo
-    deficitMaterialsCount: number; // Ruptura pendente
+    lowBatchBalanceCount: number;
+    deficitMaterialsCount: number;
     listingsWithoutBomCount: number;
   };
   kpis: {
