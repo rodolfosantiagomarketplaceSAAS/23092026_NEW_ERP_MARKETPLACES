@@ -1013,6 +1013,16 @@ export function DailySalesTable({
                         Imp. {order.tax_pct}% ({formatBRL(order.tax_amount)})
                       </div>
                     )}
+                    {order.cost_snapshot_source === "bom_fifo_pg" && (
+                      <div className="mt-0.5">
+                        <span
+                          className="inline-block px-1.5 py-0.2 rounded-xs bg-emerald-50 border border-emerald-200 text-emerald-800 font-sans text-[9px] font-bold"
+                          title="Custo real apurado automaticamente via Ficha Técnica e Lote PEPS (FIFO)"
+                        >
+                          BOM • PEPS
+                        </span>
+                      </div>
+                    )}
                   </td>
 
                   {/* 10. Lucro Limpo */}
