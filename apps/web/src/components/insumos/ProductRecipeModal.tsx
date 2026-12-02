@@ -5,9 +5,11 @@ import {
   Check,
   Copy,
   FileSpreadsheet,
+  Link2,
   Loader2,
   Plus,
   Scissors,
+  Search,
   Trash2,
   X,
 } from "lucide-react";
@@ -40,6 +42,7 @@ interface ProductRecipeModalProps {
   open: boolean;
   materials: RawMaterial[];
   existingRecipes: ProductRecipe[];
+  listings?: ListingBomCandidate[];
   editingRecipe: ProductRecipe | null;
   targetListing: ListingBomCandidate | null;
   onClose: () => void;
@@ -54,8 +57,9 @@ function formatBRL(v: number): string {
 }
 
 function makeDefaultDraftLine(mat: RawMaterial): DraftBomLine {
-  const isCoil = mat.categoria === "bobina_area" && mat.unidade_base === "mm2";
+  const isCoil = mat.unidade_base === "mm2";
   const isLinearCm = mat.unidade_base === "cm";
+  const isLiquidMl = mat.unidade_base === "ml";
   return {
     key: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     raw_material_id: mat.id,
@@ -67,8 +71,10 @@ function makeDefaultDraftLine(mat: RawMaterial): DraftBomLine {
     largura_cm: isCoil ? "20" : "",
     comprimento_cm: isCoil ? "100" : isLinearCm ? "50" : "",
     quantidade_direta:
-      mat.categoria === "filamento_peso"
+      mat.unidade_base === "g"
         ? "80"
+        : isLiquidMl
+        ? "30"
         : isLinearCm
         ? "50"
         : isCoil
@@ -83,6 +89,7 @@ export function ProductRecipeModal({
   open,
   materials,
   existingRecipes,
+  listings = [],
   editingRecipe,
   targetListing,
   onClose,
@@ -96,6 +103,12 @@ export function ProductRecipeModal({
     () => new Map(materials.map((m) => [m.id, m])),
     [materials]
   );
+
+  const [listingSearch, setListingSearch] = useState("");
+  const [selectedCandidate, setSelectedCandidate] = useState<ListingBomCandidate | null>(
+    null
+  );
+  const [applyToSiblings, setApplyToSiblings] = useState(true);
 
   const [platform, setPlatform] = useState<RecipePlatform>("mercadolivre");
   const [externalListingId, setExternalListingId] = useState("");
@@ -116,6 +129,9 @@ export function ProductRecipeModal({
     if (!open) return;
     setError(null);
     setCopySourceId("");
+    setListingSearch("");
+    setApplyToSiblings(true);
+    setSelectedCandidate(targetListing);
 
     if (editingRecipe) {
       setPlatform(editingRecipe.platform);
@@ -152,12 +168,7 @@ export function ProductRecipeModal({
         })
       );
     } else if (targetListing) {
-      setPlatform(targetListing.platform);
-      setExternalListingId(targetListing.external_listing_id);
-      setSku(targetListing.sku || "");
-      setTituloSnapshot(targetListing.title);
-      setPrecoRef(String(targetListing.price));
-      setRepasseLiquidoRef(String(targetListing.net_receive_estimate));
+      applyListingSelection(targetListing);
       setNotas("");
       setLines(activeMaterials[0] ? [makeDefaultDraftLine(activeMaterials[0])] : []);
     } else {
@@ -171,6 +182,33 @@ export function ProductRecipeModal({
       setLines(activeMaterials[0] ? [makeDefaultDraftLine(activeMaterials[0])] : []);
     }
   }, [open, editingRecipe, targetListing, activeMaterials, materialsById]);
+
+  function applyListingSelection(item: ListingBomCandidate) {
+    setSelectedCandidate(item);
+    setPlatform(item.platform);
+    setExternalListingId(item.external_listing_id);
+    setSku(item.sku || "");
+    setTituloSnapshot(
+      item.variation_name ? `${item.title} — ${item.variation_name}` : item.title
+    );
+    setPrecoRef(String(item.price));
+    setRepasseLiquidoRef(String(item.net_receive_estimate));
+    setListingSearch("");
+  }
+
+  const searchSuggestions = useMemo(() => {
+    const q = listingSearch.trim().toLowerCase();
+    if (!q || listings.length === 0) return [];
+    return listings
+      .filter(
+        (l) =>
+          l.title.toLowerCase().includes(q) ||
+          l.external_listing_id.toLowerCase().includes(q) ||
+          (l.sku || "").toLowerCase().includes(q) ||
+          (l.variation_name || "").toLowerCase().includes(q)
+      )
+      .slice(0, 8);
+  }, [listings, listingSearch]);
 
   if (!open) return null;
 
@@ -229,7 +267,10 @@ export function ProductRecipeModal({
     const w = Number.parseFloat(line.largura_cm.replace(",", ".")) || 0;
     const l = Number.parseFloat(line.comprimento_cm.replace(",", ".")) || 0;
     const d = Number.parseFloat(line.quantidade_direta.replace(",", ".")) || 0;
-    const mult = Math.max(0.01, Number.parseFloat(line.multiplicador_pecas.replace(",", ".")) || 1);
+    const mult = Math.max(
+      0.01,
+      Number.parseFloat(line.multiplicador_pecas.replace(",", ".")) || 1
+    );
     const perda = Math.max(0, Number.parseFloat(line.perda_pct.replace(",", ".")) || 0);
 
     const baseQty = mat
@@ -270,6 +311,8 @@ export function ProductRecipeModal({
   const simNetProfit = round2(parsedNetReceive - simTaxAmount - totalBomCost);
   const simMarginPct = parsedPrice > 0 ? round2((simNetProfit / parsedPrice) * 100) : 0;
 
+  const activeSiblings = selectedCandidate?.sibling_listing_ids ?? [];
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
@@ -297,6 +340,8 @@ export function ProductRecipeModal({
           taxa_liquida_referencia: parsedNetReceive > 0 ? parsedNetReceive : null,
           ativo: true,
           sync_cost_template: syncCostTemplate,
+          also_apply_to_siblings:
+            applyToSiblings && activeSiblings.length > 0 ? activeSiblings : [],
           notas: notas.trim() || null,
           items: computedLines.map((c, idx) => ({
             raw_material_id: c.line.raw_material_id,
@@ -368,6 +413,52 @@ export function ProductRecipeModal({
           {error && (
             <div className="p-2.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-medium">
               {error}
+            </div>
+          )}
+
+          {/* Buscador Autocomplete de Anúncios (elimina digitação manual de MLB) */}
+          {!targetListing && !editingRecipe && listings.length > 0 && (
+            <div className="relative">
+              <label className="block text-[11px] font-bold text-slate-800 mb-1">
+                Busca Rápida de Anúncio Sincronizado (ML / Shopee)
+              </label>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                <input
+                  type="text"
+                  placeholder="Digite título do anúncio, MLB, ID Shopee ou SKU para preencher tudo automaticamente..."
+                  value={listingSearch}
+                  onChange={(e) => setListingSearch(e.target.value)}
+                  className="w-full pl-8 pr-3 py-1.5 border border-sky-300 bg-sky-50/40 rounded text-xs focus:outline-none focus:border-sky-600"
+                />
+              </div>
+
+              {searchSuggestions.length > 0 && (
+                <div className="absolute z-20 mt-1 w-full bg-white border border-slate-300 rounded shadow-xl divide-y divide-slate-100 max-h-60 overflow-y-auto">
+                  {searchSuggestions.map((sug) => (
+                    <button
+                      key={`${sug.platform}:${sug.external_listing_id}`}
+                      type="button"
+                      onClick={() => applyListingSelection(sug)}
+                      className="w-full text-left px-3 py-2 hover:bg-sky-50 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 truncate">
+                          {sug.title}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">
+                          {sug.store_name} • {sug.external_listing_id}
+                          {sug.channel_label ? ` (${sug.channel_label})` : ""}
+                          {sug.sku ? ` • SKU: ${sug.sku}` : ""}
+                        </div>
+                      </div>
+                      <span className="font-mono font-bold text-emerald-700 shrink-0">
+                        {formatBRL(sug.price)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -448,6 +539,25 @@ export function ProductRecipeModal({
                 className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs"
               />
             </div>
+
+            {/* Par Clássico + Premium automático */}
+            {activeSiblings.length > 0 && (
+              <div className="sm:col-span-4 pt-1">
+                <label className="flex items-center gap-2 p-2 rounded bg-sky-50 border border-sky-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={applyToSiblings}
+                    onChange={(e) => setApplyToSiblings(e.target.checked)}
+                    className="rounded border-sky-400 text-sky-600"
+                  />
+                  <Link2 className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                  <span className="text-[11px] text-sky-950 font-medium">
+                    Aplicar automaticamente esta mesma Ficha Técnica ao anúncio irmão (Clássico/Premium:{" "}
+                    <strong className="font-mono">{activeSiblings.join(", ")}</strong>) para não configurar duas vezes
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Itens da Composição (BOM) */}
@@ -488,7 +598,13 @@ export function ProductRecipeModal({
                         >
                           {activeMaterials.map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.nome} ({m.unidade_base === "mm2" ? "Bobina m²" : m.unidade_base})
+                              {m.nome} (
+                              {m.unidade_base === "mm2"
+                                ? "Bobina m²"
+                                : m.unidade_base === "ml"
+                                ? "Líquido ml"
+                                : m.unidade_base}
+                              )
                             </option>
                           ))}
                         </select>
@@ -584,7 +700,7 @@ export function ProductRecipeModal({
 
                       <div className="w-16">
                         <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                          Peças
+                          Mult.
                         </label>
                         <input
                           type="number"
@@ -635,8 +751,7 @@ export function ProductRecipeModal({
                           Consumo convertido:{" "}
                           <strong className="text-slate-800">
                             {formatBaseQuantity(baseQty, mat.unidade_base, { compact: true })}
-                          </strong>{" "}
-                          ({baseQty.toLocaleString("pt-BR")} {mat.unidade_base})
+                          </strong>
                         </span>
                         <span className="font-bold text-slate-900">
                           Custo item: {formatBRL(lineCost)}
@@ -703,7 +818,7 @@ export function ProductRecipeModal({
               {parsedPrice > 0 && (
                 <div className="text-right">
                   <div className="text-[10px] uppercase font-bold text-slate-500">
-                    Lucro & Margem Líquida Estimada
+                    Lucro &amp; Margem Líquida Estimada
                   </div>
                   <div
                     className={`text-base font-black font-mono ${

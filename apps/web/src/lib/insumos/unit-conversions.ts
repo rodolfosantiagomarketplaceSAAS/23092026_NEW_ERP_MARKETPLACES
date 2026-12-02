@@ -36,16 +36,20 @@ export function calculateCoilAreaMm2(widthCm: number, lengthMeters: number): num
   return round4(wMm * lMm);
 }
 
-/**
- * Converte m² para mm² (1 m² = 1.000.000 mm²).
- */
+export function linearMetersToMm2(lengthMeters: number, widthCm = 152): number {
+  return calculateCoilAreaMm2(Math.max(1, widthCm), Math.max(0, lengthMeters));
+}
+
+export function mm2ToLinearMeters(areaMm2: number, widthCm = 152): number {
+  const wM = Math.max(0.01, Number(widthCm || 152) / 100);
+  const m2 = Math.max(0, Number(areaMm2 || 0)) / 1_000_000;
+  return round4(m2 / wM);
+}
+
 export function m2ToMm2(areaM2: number): number {
   return round4(Math.max(0, Number(areaM2 || 0)) * 1_000_000);
 }
 
-/**
- * Converte mm² para m².
- */
 export function mm2ToM2(areaMm2: number): number {
   return round4(Math.max(0, Number(areaMm2 || 0)) / 1_000_000);
 }
@@ -54,9 +58,8 @@ export function mm2ToM2(areaMm2: number): number {
  * Calcula a quantidade na `unidade_base` consumida por 1 unidade vendida na Ficha Técnica (BOM).
  * Suporta:
  *  - `corte_retangular`: Largura (cm) x Comprimento (cm) x Peças x (1 + Perda%) -> `mm²`
- *    Ex: 20cm x 100cm = 200mm x 1000mm = 200.000 mm² (0,20 m²)
- *  - `comprimento_linear`: Comprimento (cm) x Peças x (1 + Perda%) -> `cm` (ou `mm²` se insumo for bobina c/ largura padrão)
- *  - `direto`: Quantidade direta já expressa na unidade amigável (m² p/ mm², g, un ou cm)
+ *  - `comprimento_linear`: Comprimento (cm) x Peças x (1 + Perda%) -> `cm` (ou `mm²` se insumo for bobina)
+ *  - `direto`: Quantidade direta na unidade amigável (`m²` p/ `mm2`, `g`, `ml`, `cm` ou `un`)
  */
 export function calculateRecipeItemBaseQuantity(params: {
   unidadeBase: RawMaterialBaseUnit;
@@ -95,7 +98,6 @@ export function calculateRecipeItemBaseQuantity(params: {
     return round4(lenCm * pieces * wasteFactor);
   }
 
-  // Modo direto: se unidade_base é mm2 e o usuário digitou em m² na tela, converte m² -> mm²
   const rawQty = Math.max(0, Number(params.quantidadeDireta || 0));
   if (params.unidadeBase === "mm2") {
     return round4(rawQty * 1_000_000 * pieces * wasteFactor);
@@ -103,9 +105,6 @@ export function calculateRecipeItemBaseQuantity(params: {
   return round4(rawQty * pieces * wasteFactor);
 }
 
-/**
- * Calcula quantas unidades de um corte específico uma bobina/rolo/lote rende.
- */
 export function calculateBatchYieldUnits(
   batchBalanceBase: number,
   itemBaseQuantity: number
@@ -115,7 +114,7 @@ export function calculateBatchYieldUnits(
 }
 
 /**
- * Formata uma quantidade na unidade atômica (`mm2`, `g`, `un`, `cm`) de forma limpa para o operador.
+ * Formata uma quantidade na unidade atômica (`mm2`, `g`, `ml`, `cm`, `un`) para leitura humana imediata.
  */
 export function formatBaseQuantity(
   value: number,
@@ -133,10 +132,10 @@ export function formatBaseQuantity(
     if (!options?.compact && options?.larguraCm && options.larguraCm > 0) {
       const widthM = options.larguraCm / 100;
       const linearMeters = widthM > 0 ? m2 / widthM : 0;
-      return `${m2Fmt} m² (${linearMeters.toLocaleString("pt-BR", {
+      return `${linearMeters.toLocaleString("pt-BR", {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
-      })}m lin.)`;
+      })}m lin. (${m2Fmt} m²)`;
     }
     return `${m2Fmt} m²`;
   }
@@ -144,21 +143,32 @@ export function formatBaseQuantity(
   if (unit === "g") {
     if (!options?.compact && Math.abs(v) >= 1000) {
       const kg = v / 1000;
-      return `${v.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} g (${kg.toLocaleString(
-        "pt-BR",
-        { minimumFractionDigits: 2, maximumFractionDigits: 2 }
-      )} kg)`;
+      return `${kg.toLocaleString("pt-BR", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })} kg (${v.toLocaleString("pt-BR", { maximumFractionDigits: 0 })} g)`;
     }
     return `${v.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} g`;
+  }
+
+  if (unit === "ml") {
+    if (!options?.compact && Math.abs(v) >= 1000) {
+      const liters = v / 1000;
+      return `${liters.toLocaleString("pt-BR", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })} L (${v.toLocaleString("pt-BR", { maximumFractionDigits: 0 })} ml)`;
+    }
+    return `${v.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} ml`;
   }
 
   if (unit === "cm") {
     if (!options?.compact && Math.abs(v) >= 100) {
       const m = v / 100;
-      return `${v.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} cm (${m.toLocaleString(
-        "pt-BR",
-        { minimumFractionDigits: 2, maximumFractionDigits: 2 }
-      )} m)`;
+      return `${m.toLocaleString("pt-BR", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })} m (${v.toLocaleString("pt-BR", { maximumFractionDigits: 0 })} cm)`;
     }
     return `${v.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} cm`;
   }
@@ -167,7 +177,7 @@ export function formatBaseQuantity(
 }
 
 /**
- * Formata o custo unitário em escala comercial compreensível (R$/m², R$/kg, R$/m, R$/un).
+ * Formata o custo unitário em escala comercial compreensível (R$/m², R$/kg, R$/L, R$/m, R$/un).
  */
 export function formatCommercialUnitCost(
   unitCostBase: number,
@@ -194,6 +204,17 @@ export function formatCommercialUnitCost(
     })}/kg)`;
   }
 
+  if (unit === "ml") {
+    const perLiter = c * 1000;
+    return `R$ ${c.toLocaleString("pt-BR", {
+      minimumFractionDigits: 3,
+      maximumFractionDigits: 4,
+    })}/ml (${perLiter.toLocaleString("pt-BR", {
+      style: "currency",
+      currency: "BRL",
+    })}/L)`;
+  }
+
   if (unit === "cm") {
     const perMeter = c * 100;
     return `${perMeter.toLocaleString("pt-BR", {
@@ -210,14 +231,30 @@ export function formatCommercialUnitCost(
   })}/un`;
 }
 
-export function getCategoryLabel(cat: RawMaterialCategory): string {
+export function getCategoryLabel(
+  cat: RawMaterialCategory,
+  subcategoria?: string | null
+): string {
+  if (subcategoria && subcategoria.trim().length > 0) {
+    return subcategoria.trim();
+  }
   switch (cat) {
     case "bobina_area":
-      return "Bobinas / Área (PPF, Vinil)";
+      return "Bobinas / Películas (Área)";
     case "filamento_peso":
-      return "Filamentos 3D / Peso";
+      return "Filamentos & Resinas (Peso)";
+    case "liquido_volume":
+      return "Líquidos & Químicos (ml / L)";
+    case "rolo_linear":
+      return "Rolos Lineares / Fitas / Bolha";
     case "embalagem_unidade":
-      return "Embalagens & Acessórios";
+      return "Embalagens & Caixas";
+    case "acessorio_kit":
+      return "Acessórios & Componentes";
+    case "impressao_etiqueta":
+      return "Impressão & Etiquetas";
+    case "outros":
+      return "Outros Insumos Gerais";
   }
 }
 
@@ -238,18 +275,26 @@ export function getDefaultUnitAndBucketForCategory(cat: RawMaterialCategory): {
   unidade_base: RawMaterialBaseUnit;
   cost_bucket: RawMaterialCostBucket;
 } {
-  if (cat === "bobina_area") {
-    return { unidade_base: "mm2", cost_bucket: "material" };
+  switch (cat) {
+    case "bobina_area":
+      return { unidade_base: "mm2", cost_bucket: "material" };
+    case "filamento_peso":
+      return { unidade_base: "g", cost_bucket: "material" };
+    case "liquido_volume":
+      return { unidade_base: "ml", cost_bucket: "accessories_kit" };
+    case "rolo_linear":
+      return { unidade_base: "cm", cost_bucket: "packaging" };
+    case "embalagem_unidade":
+      return { unidade_base: "un", cost_bucket: "packaging" };
+    case "acessorio_kit":
+      return { unidade_base: "un", cost_bucket: "accessories_kit" };
+    case "impressao_etiqueta":
+      return { unidade_base: "un", cost_bucket: "printing" };
+    case "outros":
+      return { unidade_base: "un", cost_bucket: "material" };
   }
-  if (cat === "filamento_peso") {
-    return { unidade_base: "g", cost_bucket: "material" };
-  }
-  return { unidade_base: "un", cost_bucket: "packaging" };
 }
 
-/**
- * Retorna o lote ativo PEPS (mais antigo com saldo > 0) de um insumo.
- */
 export function findCurrentFifoBatch(batches: MaterialBatch[]): MaterialBatch | null {
   const active = batches
     .filter((b) => b.status === "ativo" && Number(b.quantidade_atual) > 0)
@@ -262,9 +307,6 @@ export function findCurrentFifoBatch(batches: MaterialBatch[]): MaterialBatch | 
   return active[0] ?? null;
 }
 
-/**
- * Calcula o custo atual PEPS e a quebra por categoria financeira de uma Ficha Técnica (BOM).
- */
 export function computeRecipeCosts(
   items: ProductRecipeItem[],
   materialsById: Map<string, RawMaterial>

@@ -12,7 +12,9 @@ import type {
 import {
   calculateCoilAreaMm2,
   getDefaultUnitAndBucketForCategory,
+  linearMetersToMm2,
   m2ToMm2,
+  mm2ToLinearMeters,
   mm2ToM2,
 } from "@/lib/insumos/unit-conversions";
 
@@ -24,6 +26,21 @@ interface RawMaterialFormModalProps {
   onSaved: () => void;
 }
 
+const CATEGORY_CARDS: Array<{
+  id: RawMaterialCategory;
+  title: string;
+  sub: string;
+}> = [
+  { id: "bobina_area", title: "Bobinas & Películas", sub: "PPF, Vinil, Chapas (m / m²)" },
+  { id: "filamento_peso", title: "Filamentos & Resinas", sub: "PLA, PETG, Pó/Peso (g / kg)" },
+  { id: "liquido_volume", title: "Líquidos & Químicos", sub: "Solução Spray, Álcool (ml / L)" },
+  { id: "rolo_linear", title: "Fitas & Rolos Lineares", sub: "Bolha, Dupla Face, Cabos (m / cm)" },
+  { id: "embalagem_unidade", title: "Embalagens & Caixas", sub: "Caixas P/M/G, Tubos, Sacolas" },
+  { id: "acessorio_kit", title: "Acessórios & Peças", sub: "Espátulas, Frascos, Microfibra" },
+  { id: "impressao_etiqueta", title: "Impressão & Etiquetas", sub: "Etiquetas 10x15, Manuais, Tags" },
+  { id: "outros", title: "Outros / Personalizado", sub: "Qualquer unidade + categoria livre" },
+];
+
 export function RawMaterialFormModal({
   open,
   editingMaterial,
@@ -34,21 +51,25 @@ export function RawMaterialFormModal({
   const [nome, setNome] = useState("");
   const [codigo, setCodigo] = useState("");
   const [categoria, setCategoria] = useState<RawMaterialCategory>("bobina_area");
+  const [subcategoria, setSubcategoria] = useState("");
   const [unidadeBase, setUnidadeBase] = useState<RawMaterialBaseUnit>("mm2");
   const [costBucket, setCostBucket] = useState<RawMaterialCostBucket>("material");
 
   const [larguraPadraoCm, setLarguraPadraoCm] = useState("152");
   const [comprimentoPadraoM, setComprimentoPadraoM] = useState("15");
   const [pesoPadraoG, setPesoPadraoG] = useState("1000");
+  const [volumePadraoMl, setVolumePadraoMl] = useState("5000");
   const [perdaPadraoPct, setPerdaPadraoPct] = useState("0");
 
-  // Para `mm2`, o usuário digita o estoque mínimo em m² na tela e convertemos para mm²
-  const [estoqueMinDisplay, setEstoqueMinDisplay] = useState("3");
+  // Escala amigável do alerta mínimo (metros lineares vs m² p/ bobina, L vs ml, m vs cm, kg vs g)
+  const [minScale, setMinScale] = useState<"linear_m" | "m2" | "L" | "ml" | "m" | "cm" | "kg" | "g" | "un">("linear_m");
+  const [estoqueMinDisplay, setEstoqueMinDisplay] = useState("2");
   const [notas, setNotas] = useState("");
 
-  // Lote inicial opcional na criação
+  // Lote inicial opcional na criação (com suporte a lote já aberto!)
   const [addInitialBatch, setAddInitialBatch] = useState(true);
-  const [loteCodigo, setLoteCodigo] = useState("");
+  const [isAlreadyOpenedBatch, setIsAlreadyOpenedBatch] = useState(false);
+  const [loteCodigo, setLoteCodigo] = useState("Bobina #01");
   const [loteDataCompra, setLoteDataCompra] = useState(() =>
     new Date().toISOString().slice(0, 10)
   );
@@ -56,6 +77,7 @@ export function RawMaterialFormModal({
   const [loteFornecedorLivre, setLoteFornecedorLivre] = useState("");
   const [loteCustoTotal, setLoteCustoTotal] = useState("");
   const [loteQtdDireta, setLoteQtdDireta] = useState("1000");
+  const [loteSaldoAtualAberto, setLoteSaldoAtualAberto] = useState("");
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,79 +87,156 @@ export function RawMaterialFormModal({
     setError(null);
 
     if (editingMaterial) {
+      const w = editingMaterial.largura_padrao_cm ?? 152;
       setNome(editingMaterial.nome);
       setCodigo(editingMaterial.codigo || "");
       setCategoria(editingMaterial.categoria);
+      setSubcategoria(editingMaterial.subcategoria || "");
       setUnidadeBase(editingMaterial.unidade_base);
       setCostBucket(editingMaterial.cost_bucket);
-      setLarguraPadraoCm(String(editingMaterial.largura_padrao_cm ?? 152));
+      setLarguraPadraoCm(String(w));
       setComprimentoPadraoM(String(editingMaterial.comprimento_padrao_m ?? 15));
       setPesoPadraoG(String(editingMaterial.peso_padrao_g ?? 1000));
+      setVolumePadraoMl(String(editingMaterial.volume_padrao_ml ?? 5000));
       setPerdaPadraoPct(String(editingMaterial.perda_padrao_pct ?? 0));
-      setEstoqueMinDisplay(
-        editingMaterial.unidade_base === "mm2"
-          ? String(mm2ToM2(editingMaterial.estoque_minimo_alerta))
-          : String(editingMaterial.estoque_minimo_alerta ?? 0)
-      );
+
+      if (editingMaterial.unidade_base === "mm2") {
+        setMinScale("linear_m");
+        setEstoqueMinDisplay(
+          String(mm2ToLinearMeters(editingMaterial.estoque_minimo_alerta, w))
+        );
+      } else if (editingMaterial.unidade_base === "cm") {
+        setMinScale("m");
+        setEstoqueMinDisplay(String((editingMaterial.estoque_minimo_alerta || 0) / 100));
+      } else if (editingMaterial.unidade_base === "ml") {
+        setMinScale("ml");
+        setEstoqueMinDisplay(String(editingMaterial.estoque_minimo_alerta ?? 0));
+      } else if (editingMaterial.unidade_base === "g") {
+        setMinScale("g");
+        setEstoqueMinDisplay(String(editingMaterial.estoque_minimo_alerta ?? 0));
+      } else {
+        setMinScale("un");
+        setEstoqueMinDisplay(String(editingMaterial.estoque_minimo_alerta ?? 0));
+      }
       setNotas(editingMaterial.notas || "");
       setAddInitialBatch(false);
     } else {
       setNome("");
       setCodigo("");
-      setCategoria("bobina_area");
-      setUnidadeBase("mm2");
-      setCostBucket("material");
-      setLarguraPadraoCm("152");
-      setComprimentoPadraoM("15");
-      setPesoPadraoG("1000");
-      setPerdaPadraoPct("0");
-      setEstoqueMinDisplay("3");
+      setSubcategoria("");
+      applyPresetForCategory("bobina_area");
       setNotas("");
       setAddInitialBatch(true);
-      setLoteCodigo("Lote #01");
+      setIsAlreadyOpenedBatch(false);
       setLoteDataCompra(new Date().toISOString().slice(0, 10));
       setLoteSupplierId("");
       setLoteFornecedorLivre("");
       setLoteCustoTotal("");
-      setLoteQtdDireta("1000");
+      setLoteSaldoAtualAberto("");
     }
   }, [open, editingMaterial]);
 
-  if (!open) return null;
-
-  function handleCategoryChange(nextCat: RawMaterialCategory) {
+  function applyPresetForCategory(nextCat: RawMaterialCategory) {
     setCategoria(nextCat);
     const defaults = getDefaultUnitAndBucketForCategory(nextCat);
     setUnidadeBase(defaults.unidade_base);
     setCostBucket(defaults.cost_bucket);
 
     if (nextCat === "bobina_area") {
-      setEstoqueMinDisplay("3");
-      if (!editingMaterial) setLoteCodigo("Bobina #01");
+      setLarguraPadraoCm("152");
+      setComprimentoPadraoM("15");
+      setMinScale("linear_m");
+      setEstoqueMinDisplay("2");
+      setLoteCodigo("Bobina #01");
+      setLoteSaldoAtualAberto("15");
     } else if (nextCat === "filamento_peso") {
+      setPesoPadraoG("1000");
+      setMinScale("g");
       setEstoqueMinDisplay("250");
       setLoteQtdDireta("1000");
-      if (!editingMaterial) setLoteCodigo("Rolo #01");
+      setLoteSaldoAtualAberto("1000");
+      setLoteCodigo("Rolo #01");
+    } else if (nextCat === "liquido_volume") {
+      setVolumePadraoMl("5000");
+      setMinScale("ml");
+      setEstoqueMinDisplay("500");
+      setLoteQtdDireta("5000");
+      setLoteSaldoAtualAberto("5000");
+      setLoteCodigo("Galão #01");
+    } else if (nextCat === "rolo_linear") {
+      setMinScale("m");
+      setEstoqueMinDisplay("5");
+      setLoteQtdDireta("50"); // 50 metros na entrada amigável -> 5000 cm
+      setLoteSaldoAtualAberto("50");
+      setLoteCodigo("Rolo #01");
     } else {
+      setMinScale("un");
       setEstoqueMinDisplay("20");
       setLoteQtdDireta("100");
-      if (!editingMaterial) setLoteCodigo("Compra #01");
+      setLoteSaldoAtualAberto("100");
+      setLoteCodigo("Lote #01");
     }
   }
 
-  const parsedWidth = Number.parseFloat(larguraPadraoCm.replace(",", ".")) || 0;
+  function handleUnitOverride(nextUnit: RawMaterialBaseUnit) {
+    setUnidadeBase(nextUnit);
+    if (nextUnit === "mm2") setMinScale("m2");
+    else if (nextUnit === "cm") setMinScale("m");
+    else if (nextUnit === "ml") setMinScale("ml");
+    else if (nextUnit === "g") setMinScale("g");
+    else setMinScale("un");
+  }
+
+  if (!open) return null;
+
+  const parsedWidth = Number.parseFloat(larguraPadraoCm.replace(",", ".")) || 152;
   const parsedLenM = Number.parseFloat(comprimentoPadraoM.replace(",", ".")) || 0;
   const parsedPesoG = Number.parseFloat(pesoPadraoG.replace(",", ".")) || 0;
+  const parsedVolMl = Number.parseFloat(volumePadraoMl.replace(",", ".")) || 0;
   const parsedPerda = Number.parseFloat(perdaPadraoPct.replace(",", ".")) || 0;
-  const parsedMinDisplay = Number.parseFloat(estoqueMinDisplay.replace(",", ".")) || 0;
+  const parsedMinDisplay = Math.max(
+    0,
+    Number.parseFloat(estoqueMinDisplay.replace(",", ".")) || 0
+  );
 
-  const minBaseAlert =
-    unidadeBase === "mm2" ? m2ToMm2(parsedMinDisplay) : Math.max(0, parsedMinDisplay);
+  let minBaseAlert = parsedMinDisplay;
+  if (unidadeBase === "mm2") {
+    minBaseAlert =
+      minScale === "linear_m"
+        ? linearMetersToMm2(parsedMinDisplay, parsedWidth)
+        : m2ToMm2(parsedMinDisplay);
+  } else if (unidadeBase === "cm" && minScale === "m") {
+    minBaseAlert = parsedMinDisplay * 100;
+  } else if (unidadeBase === "ml" && minScale === "L") {
+    minBaseAlert = parsedMinDisplay * 1000;
+  } else if (unidadeBase === "g" && minScale === "kg") {
+    minBaseAlert = parsedMinDisplay * 1000;
+  }
 
-  const initialBatchBaseQty =
-    categoria === "bobina_area"
-      ? calculateCoilAreaMm2(parsedWidth, parsedLenM)
-      : Math.max(0, Number.parseFloat(loteQtdDireta.replace(",", ".")) || 0);
+  const rawBatchInput = Math.max(
+    0,
+    Number.parseFloat(loteQtdDireta.replace(",", ".")) || 0
+  );
+  const rawOpenedInput = Math.max(
+    0,
+    Number.parseFloat(loteSaldoAtualAberto.replace(",", ".")) || 0
+  );
+
+  let initialBatchBaseQty = rawBatchInput;
+  let openedBatchBaseQty = rawOpenedInput;
+
+  if (unidadeBase === "mm2") {
+    initialBatchBaseQty = calculateCoilAreaMm2(parsedWidth, parsedLenM);
+    openedBatchBaseQty = isAlreadyOpenedBatch
+      ? calculateCoilAreaMm2(parsedWidth, rawOpenedInput)
+      : initialBatchBaseQty;
+  } else if (unidadeBase === "cm" && categoria === "rolo_linear") {
+    // Em Rolos Lineares (Bolha/Fita), digita em Metros e converte p/ cm
+    initialBatchBaseQty = rawBatchInput * 100;
+    openedBatchBaseQty = isAlreadyOpenedBatch ? rawOpenedInput * 100 : initialBatchBaseQty;
+  } else if (!isAlreadyOpenedBatch) {
+    openedBatchBaseQty = initialBatchBaseQty;
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -154,12 +253,14 @@ export function RawMaterialFormModal({
         codigo: codigo.trim() || null,
         nome: nome.trim(),
         categoria,
+        subcategoria: subcategoria.trim() || null,
         unidade_base: unidadeBase,
         cost_bucket: costBucket,
-        largura_padrao_cm: categoria === "bobina_area" && parsedWidth > 0 ? parsedWidth : null,
+        largura_padrao_cm: unidadeBase === "mm2" && parsedWidth > 0 ? parsedWidth : null,
         comprimento_padrao_m:
-          categoria === "bobina_area" && parsedLenM > 0 ? parsedLenM : null,
-        peso_padrao_g: categoria === "filamento_peso" && parsedPesoG > 0 ? parsedPesoG : null,
+          unidadeBase === "mm2" && parsedLenM > 0 ? parsedLenM : null,
+        peso_padrao_g: unidadeBase === "g" && parsedPesoG > 0 ? parsedPesoG : null,
+        volume_padrao_ml: unidadeBase === "ml" && parsedVolMl > 0 ? parsedVolMl : null,
         perda_padrao_pct: parsedPerda,
         estoque_minimo_alerta: minBaseAlert,
         notas: notas.trim() || null,
@@ -174,6 +275,8 @@ export function RawMaterialFormModal({
         if (initialBatchBaseQty <= 0) {
           throw new Error("A quantidade inicial do lote deve ser maior que zero.");
         }
+        const finalCurrentQty = Math.min(initialBatchBaseQty, openedBatchBaseQty);
+
         payload.initial_batch = {
           codigo_lote: loteCodigo.trim() || "Lote #01",
           data_compra: loteDataCompra,
@@ -181,9 +284,9 @@ export function RawMaterialFormModal({
           fornecedor: supplierName,
           custo_total_pago: totalPago,
           quantidade_inicial: initialBatchBaseQty,
-          quantidade_atual: initialBatchBaseQty,
-          largura_cm: categoria === "bobina_area" ? parsedWidth : null,
-          comprimento_m: categoria === "bobina_area" ? parsedLenM : null,
+          quantidade_atual: finalCurrentQty,
+          largura_cm: unidadeBase === "mm2" ? parsedWidth : null,
+          comprimento_m: unidadeBase === "mm2" ? parsedLenM : null,
         };
       }
 
@@ -212,7 +315,7 @@ export function RawMaterialFormModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-white border border-slate-300 rounded shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
+        className="w-full max-w-2xl bg-white border border-slate-300 rounded shadow-2xl overflow-hidden max-h-[93vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="bg-[#0F172A] text-white px-4 py-3 flex items-center justify-between shrink-0">
@@ -220,10 +323,10 @@ export function RawMaterialFormModal({
             <Layers className="w-4 h-4 text-sky-400" />
             <div>
               <h3 className="text-xs font-bold tracking-tight">
-                {editingMaterial ? "Editar Insumo Mestre" : "Novo Insumo Mestre"}
+                {editingMaterial ? "Editar Insumo Mestre" : "Novo Insumo / Matéria-Prima"}
               </h3>
               <p className="text-[10px] text-slate-400">
-                Catálogo de Matérias-Primas Variáveis, Filamentos 3D e Embalagens
+                Bobinas, Filamentos, Líquidos (ml/L), Fitas/Bolha (m), Caixas, Kits, Etiquetas e Outros
               </p>
             </div>
           </div>
@@ -244,52 +347,37 @@ export function RawMaterialFormModal({
             </div>
           )}
 
-          {/* Seleção rápida de Categoria */}
+          {/* 8 Tipos de Insumos */}
           <div>
             <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-              1. Categoria Operacional do Insumo
+              1. Tipo de Insumo
             </label>
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                {
-                  id: "bobina_area" as const,
-                  title: "Bobinas / Área",
-                  sub: "PPF Brilho/Fosco (mm² / m²)",
-                },
-                {
-                  id: "filamento_peso" as const,
-                  title: "Filamentos 3D",
-                  sub: "PLA / PETG / ABS (gramas)",
-                },
-                {
-                  id: "embalagem_unidade" as const,
-                  title: "Embalagens & Kits",
-                  sub: "Caixas, Spray, Espátula, Bolha",
-                },
-              ].map((opt) => {
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {CATEGORY_CARDS.map((opt) => {
                 const active = categoria === opt.id;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    disabled={Boolean(editingMaterial)}
-                    onClick={() => handleCategoryChange(opt.id)}
-                    className={`text-left p-2.5 rounded border transition-all ${
+                    onClick={() => applyPresetForCategory(opt.id)}
+                    className={`text-left p-2 rounded border transition-all ${
                       active
-                        ? "border-sky-600 bg-sky-50/70 text-slate-900 ring-1 ring-sky-600"
+                        ? "border-sky-600 bg-sky-50/80 text-slate-900 ring-1 ring-sky-600"
                         : "border-slate-200 bg-white hover:border-slate-300 text-slate-600"
-                    } ${editingMaterial ? "opacity-75 cursor-not-allowed" : ""}`}
+                    }`}
                   >
-                    <div className="font-bold text-[11px]">{opt.title}</div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">{opt.sub}</div>
+                    <div className="font-bold text-[11px] leading-tight">{opt.title}</div>
+                    <div className="text-[9px] text-slate-500 mt-0.5 leading-snug">
+                      {opt.sub}
+                    </div>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2.5">
-            <div className="col-span-2">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+            <div className="sm:col-span-2">
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                 Nome do Insumo *
               </label>
@@ -297,14 +385,29 @@ export function RawMaterialFormModal({
                 type="text"
                 required
                 placeholder={
-                  categoria === "bobina_area"
+                  categoria === "liquido_volume"
+                    ? "Ex: Solução Aplicação PPF / Álcool Isopropílico"
+                    : categoria === "rolo_linear"
+                    ? "Ex: Plástico Bolha 40cm / Fita Dupla Face 3M"
+                    : categoria === "bobina_area"
                     ? "Ex: Bobina PPF TPU Brilho 1.52m"
-                    : categoria === "filamento_peso"
-                    ? "Ex: Filamento PLA Branco 1.75mm"
-                    : "Ex: Caixa Papelão P / Frasco Spray 30ml"
+                    : "Ex: Caixa Papelão P / Espátula Feltro / Filamento PLA"
                 }
                 value={nome}
                 onChange={(e) => setNome(e.target.value)}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs focus:outline-none focus:border-sky-600"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Subcategoria / Rótulo Livre
+              </label>
+              <input
+                type="text"
+                placeholder="Ex: Químicos, Resina, Brinde..."
+                value={subcategoria}
+                onChange={(e) => setSubcategoria(e.target.value)}
                 className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs focus:outline-none focus:border-sky-600"
               />
             </div>
@@ -315,7 +418,7 @@ export function RawMaterialFormModal({
               </label>
               <input
                 type="text"
-                placeholder="Ex: INS-PPF-01"
+                placeholder="Ex: INS-001"
                 value={codigo}
                 onChange={(e) => setCodigo(e.target.value.toUpperCase())}
                 className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs font-mono focus:outline-none focus:border-sky-600"
@@ -323,33 +426,28 @@ export function RawMaterialFormModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Unidade Base
+                Unidade de Controle *
               </label>
               <select
                 value={unidadeBase}
-                disabled={Boolean(editingMaterial)}
-                onChange={(e) => setUnidadeBase(e.target.value as RawMaterialBaseUnit)}
+                disabled={Boolean(editingMaterial && (editingMaterial.batches?.length ?? 0) > 0)}
+                onChange={(e) => handleUnitOverride(e.target.value as RawMaterialBaseUnit)}
                 className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs bg-white focus:outline-none focus:border-sky-600 disabled:bg-slate-100"
               >
-                {categoria === "bobina_area" && (
-                  <option value="mm2">mm² (Exibe em m² / cm×m)</option>
-                )}
-                {categoria === "filamento_peso" && <option value="g">Gramas (g)</option>}
-                {categoria === "embalagem_unidade" && (
-                  <>
-                    <option value="un">Unidades (un)</option>
-                    <option value="cm">Centímetros lineares (cm)</option>
-                  </>
-                )}
+                <option value="un">Unidades (un / peça / folha)</option>
+                <option value="mm2">Área — Bobinas / Chapas (m² / cm×m)</option>
+                <option value="g">Peso — Gramas / Quilos (g / kg)</option>
+                <option value="ml">Volume — Mililitros / Litros (ml / L)</option>
+                <option value="cm">Linear — Metros / Centímetros (m / cm)</option>
               </select>
             </div>
 
             <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Classificação no Pedido
+                Conta de Custo nas Vendas
               </label>
               <select
                 value={costBucket}
@@ -358,31 +456,65 @@ export function RawMaterialFormModal({
               >
                 <option value="material">Matéria-Prima (Produto)</option>
                 <option value="packaging">Embalagem / Caixa / Bolha</option>
-                <option value="accessories_kit">Kit Acessórios (Espátula/Spray)</option>
-                <option value="printing">Impressão / Etiqueta</option>
+                <option value="accessories_kit">Kit Acessórios (Espátula/Spray/Brinde)</option>
+                <option value="printing">Impressão / Etiqueta / Papelaria</option>
               </select>
             </div>
 
             <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Alerta Mínimo ({unidadeBase === "mm2" ? "m²" : unidadeBase})
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                value={estoqueMinDisplay}
-                onChange={(e) => setEstoqueMinDisplay(e.target.value)}
-                className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs font-mono focus:outline-none focus:border-sky-600"
-              />
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] font-semibold text-slate-700">
+                  Alerta Estoque Mínimo
+                </label>
+                {unidadeBase === "mm2" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (minScale === "linear_m") {
+                        setMinScale("m2");
+                        setEstoqueMinDisplay(
+                          String(mm2ToM2(linearMetersToMm2(parsedMinDisplay, parsedWidth)))
+                        );
+                      } else {
+                        setMinScale("linear_m");
+                        setEstoqueMinDisplay(
+                          String(mm2ToLinearMeters(m2ToMm2(parsedMinDisplay), parsedWidth))
+                        );
+                      }
+                    }}
+                    className="text-[10px] text-sky-700 font-bold hover:underline"
+                  >
+                    Digitar em {minScale === "linear_m" ? "m²" : "metros"}
+                  </button>
+                )}
+              </div>
+              <div className="relative">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={estoqueMinDisplay}
+                  onChange={(e) => setEstoqueMinDisplay(e.target.value)}
+                  className="w-full pl-2.5 pr-16 py-1.5 border border-slate-300 rounded text-xs font-mono focus:outline-none focus:border-sky-600"
+                />
+                <span className="absolute right-2.5 top-1.5 text-[10px] font-bold text-slate-500">
+                  {unidadeBase === "mm2"
+                    ? minScale === "linear_m"
+                      ? "m lin."
+                      : "m²"
+                    : unidadeBase === "cm"
+                    ? "metros"
+                    : unidadeBase}
+                </span>
+              </div>
             </div>
           </div>
 
-          {categoria === "bobina_area" && (
+          {unidadeBase === "mm2" && (
             <div className="grid grid-cols-3 gap-2.5 p-2.5 rounded bg-slate-50 border border-slate-200">
               <div>
                 <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                  Largura Padrão Bobina (cm)
+                  Largura Padrão Bobina/Chapa (cm)
                 </label>
                 <input
                   type="number"
@@ -395,7 +527,7 @@ export function RawMaterialFormModal({
               </div>
               <div>
                 <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                  Compr. Padrão Bobina (m)
+                  Compr. Padrão Fechado (m)
                 </label>
                 <input
                   type="number"
@@ -426,23 +558,39 @@ export function RawMaterialFormModal({
           {/* Cadastro Rápido do 1º Lote na Criação */}
           {!editingMaterial && (
             <div className="border border-slate-200 rounded p-3 bg-slate-50/70 space-y-2.5">
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={addInitialBatch}
-                  onChange={(e) => setAddInitialBatch(e.target.checked)}
-                  className="rounded border-slate-300 text-sky-600"
-                />
-                <span className="font-bold text-slate-800 text-[11px]">
-                  Já registrar o 1º Lote / Entrada de Compra em Estoque PEPS
-                </span>
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={addInitialBatch}
+                    onChange={(e) => setAddInitialBatch(e.target.checked)}
+                    className="rounded border-slate-300 text-sky-600"
+                  />
+                  <span className="font-bold text-slate-800 text-[11px]">
+                    Já lançar o 1º Lote / Estoque Inicial agora
+                  </span>
+                </label>
+
+                {addInitialBatch && (
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none text-[11px] text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                    <input
+                      type="checkbox"
+                      checked={isAlreadyOpenedBatch}
+                      onChange={(e) => setIsAlreadyOpenedBatch(e.target.checked)}
+                      className="rounded border-amber-400 text-amber-600"
+                    />
+                    <span className="font-semibold">
+                      Bobina / Lote já está aberto (em uso)
+                    </span>
+                  </label>
+                )}
+              </div>
 
               {addInitialBatch && (
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
                   <div>
                     <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                      Código do Lote *
+                      Identificação do Lote *
                     </label>
                     <input
                       type="text"
@@ -467,8 +615,8 @@ export function RawMaterialFormModal({
                   </div>
 
                   <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                      Custo Total Pago (R$) *
+                    <label className="block text-[10px] font-bold text-emerald-800 mb-1">
+                      Valor Pago Fechado (R$) *
                     </label>
                     <input
                       type="number"
@@ -478,14 +626,18 @@ export function RawMaterialFormModal({
                       placeholder="Ex: 110.00"
                       value={loteCustoTotal}
                       onChange={(e) => setLoteCustoTotal(e.target.value)}
-                      className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono"
+                      className="w-full px-2 py-1.5 bg-white border border-emerald-400 rounded text-xs font-mono font-bold"
                     />
                   </div>
 
-                  {categoria !== "bobina_area" && (
+                  {unidadeBase !== "mm2" && (
                     <div>
                       <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                        Qtd Inicial ({unidadeBase}) *
+                        Qtd Original Comprada (
+                        {categoria === "rolo_linear" && unidadeBase === "cm"
+                          ? "metros"
+                          : unidadeBase}
+                        ) *
                       </label>
                       <input
                         type="number"
@@ -499,6 +651,29 @@ export function RawMaterialFormModal({
                     </div>
                   )}
 
+                  {isAlreadyOpenedBatch && (
+                    <div>
+                      <label className="block text-[10px] font-bold text-amber-800 mb-1">
+                        Saldo Restante Hoje (
+                        {unidadeBase === "mm2"
+                          ? "metros lin."
+                          : categoria === "rolo_linear" && unidadeBase === "cm"
+                          ? "metros"
+                          : unidadeBase}
+                        ) *
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        required={isAlreadyOpenedBatch}
+                        value={loteSaldoAtualAberto}
+                        onChange={(e) => setLoteSaldoAtualAberto(e.target.value)}
+                        className="w-full px-2 py-1.5 bg-amber-50/50 border border-amber-400 rounded text-xs font-mono font-bold"
+                      />
+                    </div>
+                  )}
+
                   <div>
                     <label className="block text-[10px] font-semibold text-slate-600 mb-1">
                       Fornecedor Cadastrado
@@ -508,7 +683,7 @@ export function RawMaterialFormModal({
                       onChange={(e) => setLoteSupplierId(e.target.value)}
                       className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs"
                     >
-                      <option value="">— Opcional —</option>
+                      <option value="">— Selecionar —</option>
                       {suppliers.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.trade_name}
@@ -517,18 +692,20 @@ export function RawMaterialFormModal({
                     </select>
                   </div>
 
-                  <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                      Ou Nome do Fornecedor
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Ex: Distribuidora XP"
-                      value={loteFornecedorLivre}
-                      onChange={(e) => setLoteFornecedorLivre(e.target.value)}
-                      className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs"
-                    />
-                  </div>
+                  {!loteSupplierId && (
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                        Ou Nome Fornecedor
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ex: Distribuidora"
+                        value={loteFornecedorLivre}
+                        onChange={(e) => setLoteFornecedorLivre(e.target.value)}
+                        className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -540,7 +717,7 @@ export function RawMaterialFormModal({
             </label>
             <input
               type="text"
-              placeholder="Especificações de espessura, gramatura, cor ou fornecedor..."
+              placeholder="Espessura, cor, diluição, gramatura ou observação de compra..."
               value={notas}
               onChange={(e) => setNotas(e.target.value)}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs focus:outline-none focus:border-sky-600"

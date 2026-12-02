@@ -74,7 +74,8 @@ export async function GET(request: NextRequest) {
         codigo_lote_snapshot: String(c.codigo_lote_snapshot),
         fornecedor_snapshot: (c.fornecedor_snapshot as string | null) ?? null,
         insumo_nome_snapshot: String(c.insumo_nome_snapshot),
-        unidade_base_snapshot: c.unidade_base_snapshot as SaleMaterialConsumption["unidade_base_snapshot"],
+        unidade_base_snapshot:
+          c.unidade_base_snapshot as SaleMaterialConsumption["unidade_base_snapshot"],
         cost_bucket: (c.cost_bucket as SaleMaterialConsumption["cost_bucket"]) || "material",
         quantidade_consumida: Number(c.quantidade_consumida || 0),
         custo_unitario_aplicado: Number(c.custo_unitario_aplicado || 0),
@@ -116,6 +117,26 @@ export async function POST(request: NextRequest) {
   const admin = createSupabaseAdminClient();
 
   try {
+    if (parsed.data.action === "apply_period") {
+      const { data, error } = await admin.rpc("fn_process_period_sales_bom_fifo", {
+        p_organization_id: ctx.organizationId ?? null,
+        p_user_id: ctx.userId,
+        p_from_date: parsed.data.date_from,
+        p_to_date: parsed.data.date_to,
+      });
+
+      if (error) {
+        if (error.message.includes("fn_process_period_sales_bom_fifo")) {
+          throw new Error(
+            "Execute a migration complementar 20261202120000 no SQL Editor do Supabase para habilitar o reprocessamento em lote por período."
+          );
+        }
+        throw new Error(error.message);
+      }
+
+      return NextResponse.json({ success: true, result: data });
+    }
+
     if (parsed.data.action === "restock") {
       const { data, error } = await admin.rpc("fn_restock_post_shipment_consumption", {
         p_consumption_id: parsed.data.consumption_id,
@@ -129,7 +150,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true, result: data });
     }
 
-    // `process_order`: aplica Ficha Técnica PEPS manualmente a um pedido específico (força retroativo c/ idempotência)
     const { platform, order_id } = parsed.data;
 
     if (platform === "mercadolivre") {

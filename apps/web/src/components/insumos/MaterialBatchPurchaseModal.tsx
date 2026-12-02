@@ -43,17 +43,21 @@ export function MaterialBatchPurchaseModal({
   const [notaFiscal, setNotaFiscal] = useState("");
   const [custoTotalPago, setCustoTotalPago] = useState("");
 
-  // Entradas intuitivas da Calculadora de Rendimento
+  // Entradas intuitivas por unidade
   const [larguraCm, setLarguraCm] = useState("152");
   const [comprimentoM, setComprimentoM] = useState("15");
-  const [qtdRolosOuPacotes, setQtdRolosOuPacotes] = useState("1");
-  const [pesoPorRoloG, setPesoPorRoloG] = useState("1000");
-  const [qtdDiretaUnOuCm, setQtdDiretaUnOuCm] = useState("100");
+  const [qtdEmbalagensCompra, setQtdEmbalagensCompra] = useState("1");
+  const [conteudoPorEmbalagem, setConteudoPorEmbalagem] = useState("1000");
+  const [inputScale, setInputScale] = useState<"g" | "kg" | "ml" | "L" | "cm" | "m" | "un">("g");
 
-  // Simulador rápido de quantos cortes/peças este lote vai render
+  // Suporte a bobina/galão/rolo já aberto
+  const [isOpenedLot, setIsOpenedLot] = useState(false);
+  const [saldoRestanteDisplay, setSaldoRestanteDisplay] = useState("");
+
+  // Simulador rápido
   const [simCutWidthCm, setSimCutWidthCm] = useState("20");
   const [simCutLengthCm, setSimCutLengthCm] = useState("100");
-  const [simFilamentGrams, setSimFilamentGrams] = useState("80");
+  const [simUnitConsume, setSimUnitConsume] = useState("80");
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,47 +80,97 @@ export function MaterialBatchPurchaseModal({
     setMaterialId(mat.id);
     const nextNum = (mat.batches?.length ?? 0) + 1;
     const prefix =
-      mat.categoria === "bobina_area"
+      mat.unidade_base === "mm2"
         ? "Bobina"
-        : mat.categoria === "filamento_peso"
+        : mat.unidade_base === "ml"
+        ? "Galão"
+        : mat.unidade_base === "g" || mat.unidade_base === "cm"
         ? "Rolo"
         : "Lote";
-    setCodigoLote(`${prefix} ${mat.nome.split(" ").slice(0, 2).join(" ")} #${String(nextNum).padStart(2, "0")}`);
+    setCodigoLote(
+      `${prefix} ${mat.nome.split(" ").slice(0, 2).join(" ")} #${String(nextNum).padStart(
+        2,
+        "0"
+      )}`
+    );
     setLarguraCm(String(mat.largura_padrao_cm ?? 152));
     setComprimentoM(String(mat.comprimento_padrao_m ?? 15));
-    setQtdRolosOuPacotes("1");
-    setPesoPorRoloG(String(mat.peso_padrao_g ?? 1000));
-    setQtdDiretaUnOuCm(mat.unidade_base === "cm" ? "5000" : "100");
+    setQtdEmbalagensCompra("1");
+    setIsOpenedLot(false);
     setCustoTotalPago("");
     setNotaFiscal("");
+
+    if (mat.unidade_base === "g") {
+      setInputScale("g");
+      setConteudoPorEmbalagem(String(mat.peso_padrao_g ?? 1000));
+      setSimUnitConsume("80");
+    } else if (mat.unidade_base === "ml") {
+      setInputScale("L");
+      const liters = (mat.volume_padrao_ml ?? 5000) / 1000;
+      setConteudoPorEmbalagem(String(liters));
+      setSimUnitConsume("30");
+    } else if (mat.unidade_base === "cm") {
+      setInputScale("m");
+      setConteudoPorEmbalagem("50");
+      setSimUnitConsume("50");
+    } else {
+      setInputScale("un");
+      setConteudoPorEmbalagem("100");
+      setSimUnitConsume("1");
+    }
   }
 
   if (!open) return null;
 
   const parsedCusto = Math.max(0, Number.parseFloat(custoTotalPago.replace(",", ".")) || 0);
-  const parsedLargura = Math.max(0, Number.parseFloat(larguraCm.replace(",", ".")) || 0);
+  const parsedLargura = Math.max(1, Number.parseFloat(larguraCm.replace(",", ".")) || 152);
   const parsedComprM = Math.max(0, Number.parseFloat(comprimentoM.replace(",", ".")) || 0);
-  const parsedMulti = Math.max(1, Number.parseFloat(qtdRolosOuPacotes.replace(",", ".")) || 1);
-  const parsedPesoRolo = Math.max(0, Number.parseFloat(pesoPorRoloG.replace(",", ".")) || 0);
-  const parsedDireta = Math.max(0, Number.parseFloat(qtdDiretaUnOuCm.replace(",", ".")) || 0);
+  const parsedMulti = Math.max(
+    1,
+    Number.parseFloat(qtdEmbalagensCompra.replace(",", ".")) || 1
+  );
+  const parsedConteudo = Math.max(
+    0,
+    Number.parseFloat(conteudoPorEmbalagem.replace(",", ".")) || 0
+  );
+  const parsedOpenedVal = Math.max(
+    0,
+    Number.parseFloat(saldoRestanteDisplay.replace(",", ".")) || 0
+  );
 
   let calculatedBaseQty = 0;
+  let currentBalanceBaseQty = 0;
+
   if (selectedMaterial) {
-    if (selectedMaterial.categoria === "bobina_area") {
+    if (selectedMaterial.unidade_base === "mm2") {
       calculatedBaseQty = calculateCoilAreaMm2(parsedLargura, parsedComprM * parsedMulti);
-    } else if (selectedMaterial.categoria === "filamento_peso") {
-      calculatedBaseQty = parsedPesoRolo * parsedMulti;
+      currentBalanceBaseQty = isOpenedLot
+        ? calculateCoilAreaMm2(parsedLargura, parsedOpenedVal)
+        : calculatedBaseQty;
     } else {
-      calculatedBaseQty = parsedDireta;
+      let scaleMultiplier = 1;
+      if (
+        (selectedMaterial.unidade_base === "g" && inputScale === "kg") ||
+        (selectedMaterial.unidade_base === "ml" && inputScale === "L")
+      ) {
+        scaleMultiplier = 1000;
+      } else if (selectedMaterial.unidade_base === "cm" && inputScale === "m") {
+        scaleMultiplier = 100;
+      }
+      calculatedBaseQty = parsedConteudo * parsedMulti * scaleMultiplier;
+      currentBalanceBaseQty = isOpenedLot
+        ? parsedOpenedVal * scaleMultiplier
+        : calculatedBaseQty;
     }
   }
 
+  currentBalanceBaseQty = Math.min(calculatedBaseQty, currentBalanceBaseQty);
   const unitCostBase = calculatedBaseQty > 0 ? parsedCusto / calculatedBaseQty : 0;
 
-  // Simulador automático de rendimento
+  // Simulador de rendimento por pedido
   let simPieceBaseQty = 0;
   let simLabel = "";
-  if (selectedMaterial?.categoria === "bobina_area") {
+  if (selectedMaterial?.unidade_base === "mm2") {
     const sw = Number.parseFloat(simCutWidthCm.replace(",", ".")) || 20;
     const sl = Number.parseFloat(simCutLengthCm.replace(",", ".")) || 100;
     simPieceBaseQty = calculateRecipeItemBaseQuantity({
@@ -125,17 +179,14 @@ export function MaterialBatchPurchaseModal({
       larguraCm: sw,
       comprimentoCm: sl,
     });
-    simLabel = `cortes de ${sw}cm × ${sl}cm`;
-  } else if (selectedMaterial?.categoria === "filamento_peso") {
-    const sg = Number.parseFloat(simFilamentGrams.replace(",", ".")) || 80;
-    simPieceBaseQty = sg;
-    simLabel = `peças de ${sg}g`;
+    simLabel = `cortes de ${sw}×${sl}cm`;
   } else if (selectedMaterial) {
-    simPieceBaseQty = selectedMaterial.unidade_base === "cm" ? 50 : 1;
-    simLabel = selectedMaterial.unidade_base === "cm" ? "envios de 50cm" : "pedidos unitários";
+    const su = Math.max(0.01, Number.parseFloat(simUnitConsume.replace(",", ".")) || 1);
+    simPieceBaseQty = su;
+    simLabel = `consumos de ${su} ${selectedMaterial.unidade_base}`;
   }
 
-  const estimatedYieldUnits = calculateBatchYieldUnits(calculatedBaseQty, simPieceBaseQty);
+  const estimatedYieldUnits = calculateBatchYieldUnits(currentBalanceBaseQty, simPieceBaseQty);
   const costPerSimUnit = simPieceBaseQty * unitCostBase;
 
   async function handleSubmit(e: React.FormEvent) {
@@ -162,13 +213,10 @@ export function MaterialBatchPurchaseModal({
           nota_fiscal: notaFiscal.trim() || null,
           custo_total_pago: parsedCusto,
           quantidade_inicial: calculatedBaseQty,
-          quantidade_atual: calculatedBaseQty,
-          largura_cm:
-            selectedMaterial.categoria === "bobina_area" ? parsedLargura : null,
+          quantidade_atual: currentBalanceBaseQty,
+          largura_cm: selectedMaterial.unidade_base === "mm2" ? parsedLargura : null,
           comprimento_m:
-            selectedMaterial.categoria === "bobina_area"
-              ? parsedComprM * parsedMulti
-              : null,
+            selectedMaterial.unidade_base === "mm2" ? parsedComprM * parsedMulti : null,
         }),
       });
 
@@ -203,7 +251,7 @@ export function MaterialBatchPurchaseModal({
                 Nova Compra / Entrada de Lote (Fila PEPS)
               </h3>
               <p className="text-[10px] text-slate-400">
-                Calculadora automática de custo real e rendimento físico por lote
+                Suporta bobinas, rolos, galões (L/ml), caixas e lotes já abertos
               </p>
             </div>
           </div>
@@ -240,7 +288,7 @@ export function MaterialBatchPurchaseModal({
               >
                 {activeMaterials.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.nome} ({m.unidade_base === "mm2" ? "m²/mm²" : m.unidade_base})
+                    {m.nome} ({m.unidade_base === "mm2" ? "m²/m" : m.unidade_base})
                   </option>
                 ))}
               </select>
@@ -248,12 +296,11 @@ export function MaterialBatchPurchaseModal({
 
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Identificação da Bobina / Lote *
+                Identificação do Lote *
               </label>
               <input
                 type="text"
                 required
-                placeholder="Ex: Bobina PPF #04 ou Rolo PLA Branco #02"
                 value={codigoLote}
                 onChange={(e) => setCodigoLote(e.target.value)}
                 className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs font-mono focus:outline-none focus:border-sky-600"
@@ -308,7 +355,7 @@ export function MaterialBatchPurchaseModal({
               ) : (
                 <input
                   type="text"
-                  placeholder="Ex: Fornecedor Têxtil/3D"
+                  placeholder="Ex: Distribuidora"
                   value={fornecedorNome}
                   onChange={(e) => setFornecedorNome(e.target.value)}
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs"
@@ -317,15 +364,35 @@ export function MaterialBatchPurchaseModal({
             </div>
           </div>
 
-          {/* Dimensões / Quantidade Comprada + Custo Pago */}
+          {/* Quantidade Comprada + Custo Pago + Opção de Lote Aberto */}
           {selectedMaterial && (
             <div className="p-3 rounded bg-slate-50 border border-slate-200 space-y-2.5">
-              <div className="text-[11px] font-bold text-slate-800">
-                Medidas da Entrada & Valor Pago
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-slate-800">
+                  Quantidade Comprada &amp; Valor Pago
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-900 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={isOpenedLot}
+                    onChange={(e) => {
+                      setIsOpenedLot(e.target.checked);
+                      if (e.target.checked) {
+                        setSaldoRestanteDisplay(
+                          selectedMaterial.unidade_base === "mm2"
+                            ? comprimentoM
+                            : conteudoPorEmbalagem
+                        );
+                      }
+                    }}
+                    className="rounded border-amber-400 text-amber-600"
+                  />
+                  <span className="font-semibold">Já está aberto / parcialmente usado</span>
+                </label>
               </div>
 
-              {selectedMaterial.categoria === "bobina_area" ? (
-                <div className="grid grid-cols-4 gap-2">
+              {selectedMaterial.unidade_base === "mm2" ? (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <div>
                     <label className="block text-[10px] font-semibold text-slate-600 mb-1">
                       Largura (cm) *
@@ -342,7 +409,7 @@ export function MaterialBatchPurchaseModal({
                   </div>
                   <div>
                     <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                      Compr. (m) *
+                      Compr. Fechado (m) *
                     </label>
                     <input
                       type="number"
@@ -362,8 +429,8 @@ export function MaterialBatchPurchaseModal({
                       type="number"
                       step="1"
                       min="1"
-                      value={qtdRolosOuPacotes}
-                      onChange={(e) => setQtdRolosOuPacotes(e.target.value)}
+                      value={qtdEmbalagensCompra}
+                      onChange={(e) => setQtdEmbalagensCompra(e.target.value)}
                       className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono"
                     />
                   </div>
@@ -376,43 +443,81 @@ export function MaterialBatchPurchaseModal({
                       step="0.01"
                       min="0"
                       required
-                      placeholder="1800.00"
+                      placeholder="2799.00"
                       value={custoTotalPago}
                       onChange={(e) => setCustoTotalPago(e.target.value)}
                       className="w-full px-2 py-1.5 bg-white border border-emerald-400 rounded text-xs font-mono font-bold"
                     />
                   </div>
                 </div>
-              ) : selectedMaterial.categoria === "filamento_peso" ? (
-                <div className="grid grid-cols-3 gap-2">
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <div>
                     <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                      Peso p/ Rolo (g) *
+                      Unidade Compra
+                    </label>
+                    <select
+                      value={inputScale}
+                      onChange={(e) =>
+                        setInputScale(
+                          e.target.value as "g" | "kg" | "ml" | "L" | "cm" | "m" | "un"
+                        )
+                      }
+                      className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs font-semibold"
+                    >
+                      {selectedMaterial.unidade_base === "g" && (
+                        <>
+                          <option value="g">Gramas (g)</option>
+                          <option value="kg">Quilos (kg)</option>
+                        </>
+                      )}
+                      {selectedMaterial.unidade_base === "ml" && (
+                        <>
+                          <option value="L">Litros (L)</option>
+                          <option value="ml">Mililitros (ml)</option>
+                        </>
+                      )}
+                      {selectedMaterial.unidade_base === "cm" && (
+                        <>
+                          <option value="m">Metros (m)</option>
+                          <option value="cm">Centímetros (cm)</option>
+                        </>
+                      )}
+                      {selectedMaterial.unidade_base === "un" && (
+                        <option value="un">Unidades (un)</option>
+                      )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                      Qtd p/ Volume ({inputScale}) *
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      value={conteudoPorEmbalagem}
+                      onChange={(e) => setConteudoPorEmbalagem(e.target.value)}
+                      className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                      Nº Volumes/Rolos
                     </label>
                     <input
                       type="number"
                       step="1"
                       min="1"
-                      required
-                      value={pesoPorRoloG}
-                      onChange={(e) => setPesoPorRoloG(e.target.value)}
+                      value={qtdEmbalagensCompra}
+                      onChange={(e) => setQtdEmbalagensCompra(e.target.value)}
                       className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono"
                     />
                   </div>
-                  <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                      Qtd de Rolos *
-                    </label>
-                    <input
-                      type="number"
-                      step="1"
-                      min="1"
-                      required
-                      value={qtdRolosOuPacotes}
-                      onChange={(e) => setQtdRolosOuPacotes(e.target.value)}
-                      className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono"
-                    />
-                  </div>
+
                   <div>
                     <label className="block text-[10px] font-bold text-emerald-800 mb-1">
                       Total Pago (R$) *
@@ -429,67 +534,54 @@ export function MaterialBatchPurchaseModal({
                     />
                   </div>
                 </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                      Quantidade Comprada ({selectedMaterial.unidade_base}) *
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
-                      required
-                      value={qtdDiretaUnOuCm}
-                      onChange={(e) => setQtdDiretaUnOuCm(e.target.value)}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-bold text-emerald-800 mb-1">
-                      Valor Total Pago (R$) *
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      required
-                      placeholder="85.00"
-                      value={custoTotalPago}
-                      onChange={(e) => setCustoTotalPago(e.target.value)}
-                      className="w-full px-2.5 py-1.5 bg-white border border-emerald-400 rounded text-xs font-mono font-bold"
-                    />
-                  </div>
+              )}
+
+              {isOpenedLot && (
+                <div className="pt-1">
+                  <label className="block text-[10px] font-bold text-amber-900 mb-1">
+                    Saldo Físico Restante Hoje (
+                    {selectedMaterial.unidade_base === "mm2" ? "metros lineares" : inputScale}
+                    ) — o custo unitário continua baseado na bobina/embalagem cheia:
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    required
+                    value={saldoRestanteDisplay}
+                    onChange={(e) => setSaldoRestanteDisplay(e.target.value)}
+                    className="w-48 px-2.5 py-1.5 bg-amber-50/70 border border-amber-400 rounded text-xs font-mono font-bold"
+                  />
                 </div>
               )}
             </div>
           )}
 
-          {/* Painel da Calculadora Automática de Rendimento */}
+          {/* Calculadora Automática de Rendimento */}
           {selectedMaterial && calculatedBaseQty > 0 && (
             <div className="rounded border border-sky-200 bg-sky-50/60 p-3 space-y-2 tabular-nums">
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-900">
                   <Calculator className="w-3.5 h-3.5 text-sky-600" />
-                  Calculadora de Rendimento & Custo Exato do Lote
+                  Calculadora de Custo &amp; Rendimento Real
                 </span>
                 <span className="text-[10px] font-mono text-slate-500">
-                  Base: {calculatedBaseQty.toLocaleString("pt-BR")} {selectedMaterial.unidade_base}
+                  {currentBalanceBaseQty.toLocaleString("pt-BR")} {selectedMaterial.unidade_base} disponíveis
                 </span>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
                 <div className="bg-white border border-slate-200 rounded p-2">
-                  <div className="text-[10px] text-slate-500">Saldo Inicial Convertido</div>
+                  <div className="text-[10px] text-slate-500">Saldo Disponível</div>
                   <div className="text-xs font-bold font-mono text-slate-900 mt-0.5">
-                    {formatBaseQuantity(calculatedBaseQty, selectedMaterial.unidade_base, {
+                    {formatBaseQuantity(currentBalanceBaseQty, selectedMaterial.unidade_base, {
                       larguraCm: parsedLargura,
                     })}
                   </div>
                 </div>
 
                 <div className="bg-white border border-slate-200 rounded p-2">
-                  <div className="text-[10px] text-slate-500">Custo Comercial Calculado</div>
+                  <div className="text-[10px] text-slate-500">Custo Real Unitário</div>
                   <div className="text-xs font-bold font-mono text-emerald-700 mt-0.5">
                     {formatCommercialUnitCost(unitCostBase, selectedMaterial.unidade_base)}
                   </div>
@@ -500,15 +592,20 @@ export function MaterialBatchPurchaseModal({
                   <div className="text-xs font-bold font-mono text-sky-800 mt-0.5">
                     ~{estimatedYieldUnits} un{" "}
                     <span className="text-[10px] font-normal text-slate-500">
-                      ({costPerSimUnit.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}/un)
+                      (
+                      {costPerSimUnit.toLocaleString("pt-BR", {
+                        style: "currency",
+                        currency: "BRL",
+                      })}
+                      /un)
                     </span>
                   </div>
                 </div>
               </div>
 
-              {selectedMaterial.categoria === "bobina_area" && (
+              {selectedMaterial.unidade_base === "mm2" ? (
                 <div className="flex items-center gap-2 text-[10px] text-slate-600 pt-0.5">
-                  <span>Simular corte padrão:</span>
+                  <span>Simular corte:</span>
                   <input
                     type="number"
                     value={simCutWidthCm}
@@ -524,18 +621,18 @@ export function MaterialBatchPurchaseModal({
                   />
                   <span>cm ({simLabel})</span>
                 </div>
-              )}
-
-              {selectedMaterial.categoria === "filamento_peso" && (
+              ) : (
                 <div className="flex items-center gap-2 text-[10px] text-slate-600 pt-0.5">
-                  <span>Simular peça 3D com peso:</span>
+                  <span>Simular consumo por venda:</span>
                   <input
                     type="number"
-                    value={simFilamentGrams}
-                    onChange={(e) => setSimFilamentGrams(e.target.value)}
+                    value={simUnitConsume}
+                    onChange={(e) => setSimUnitConsume(e.target.value)}
                     className="w-16 px-1.5 py-0.5 bg-white border border-slate-300 rounded font-mono text-center"
                   />
-                  <span>g ({simLabel})</span>
+                  <span>
+                    {selectedMaterial.unidade_base} ({simLabel})
+                  </span>
                 </div>
               )}
             </div>

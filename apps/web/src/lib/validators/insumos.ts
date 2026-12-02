@@ -3,10 +3,15 @@ import { z } from "zod";
 export const rawMaterialCategorySchema = z.enum([
   "bobina_area",
   "filamento_peso",
+  "liquido_volume",
+  "rolo_linear",
   "embalagem_unidade",
+  "acessorio_kit",
+  "impressao_etiqueta",
+  "outros",
 ]);
 
-export const rawMaterialBaseUnitSchema = z.enum(["mm2", "g", "un", "cm"]);
+export const rawMaterialBaseUnitSchema = z.enum(["mm2", "g", "ml", "cm", "un"]);
 
 export const rawMaterialCostBucketSchema = z.enum([
   "material",
@@ -19,16 +24,17 @@ export const createRawMaterialSchema = z.object({
   codigo: z.string().trim().max(48).optional().nullable(),
   nome: z.string().trim().min(2, "Informe o nome do insumo.").max(180),
   categoria: rawMaterialCategorySchema,
+  subcategoria: z.string().trim().max(80).optional().nullable(),
   unidade_base: rawMaterialBaseUnitSchema,
   cost_bucket: rawMaterialCostBucketSchema.default("material"),
   largura_padrao_cm: z.number().positive().max(10000).optional().nullable(),
-  comprimento_padrao_m: z.number().positive().max(10000).optional().nullable(),
-  peso_padrao_g: z.number().positive().max(1000000).optional().nullable(),
+  comprimento_padrao_m: z.number().positive().max(100000).optional().nullable(),
+  peso_padrao_g: z.number().positive().max(10000000).optional().nullable(),
+  volume_padrao_ml: z.number().positive().max(10000000).optional().nullable(),
   perda_padrao_pct: z.number().min(0).max(95).default(0),
   estoque_minimo_alerta: z.number().min(0).default(0),
   notas: z.string().trim().max(1000).optional().nullable(),
   ativo: z.boolean().default(true),
-  // Permite opcionalmente já cadastrar o 1º lote junto com o insumo
   initial_batch: z
     .object({
       codigo_lote: z.string().trim().min(1).max(80),
@@ -76,7 +82,10 @@ export const updateMaterialBatchSchema = z.object({
   fornecedor: z.string().trim().max(160).optional().nullable(),
   nota_fiscal: z.string().trim().max(64).optional().nullable(),
   custo_total_pago: z.number().min(0).optional(),
+  quantidade_inicial: z.number().positive().optional(),
   quantidade_atual: z.number().min(0).optional(),
+  largura_cm: z.number().positive().optional().nullable(),
+  comprimento_m: z.number().positive().optional().nullable(),
   status: z.enum(["ativo", "esgotado", "arquivado"]).optional(),
   notas: z.string().trim().max(1000).optional().nullable(),
 });
@@ -105,6 +114,7 @@ export const upsertProductRecipeSchema = z
     taxa_liquida_referencia: z.number().min(0).optional().nullable(),
     ativo: z.boolean().default(true),
     sync_cost_template: z.boolean().default(true),
+    also_apply_to_siblings: z.array(z.string().trim().min(1).max(64)).optional().default([]),
     notas: z.string().trim().max(1000).optional().nullable(),
     items: z.array(recipeItemInputSchema).min(1, "Adicione ao menos 1 insumo na Ficha Técnica."),
   })
@@ -146,5 +156,10 @@ export const consumptionActionSchema = z.discriminatedUnion("action", [
     action: z.literal("process_order"),
     platform: z.enum(["mercadolivre", "shopee"]),
     order_id: z.string().uuid(),
+  }),
+  z.object({
+    action: z.literal("apply_period"),
+    date_from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    date_to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   }),
 ]);

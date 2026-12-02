@@ -52,6 +52,10 @@ import { ErpListingLinkBadge } from "@/components/produtos/ErpListingLinkBadge";
 import { LinkListingModal } from "@/components/produtos/LinkListingModal";
 import { ProductDetailDrawer } from "@/components/produtos/ProductDetailDrawer";
 import type { ErpListingLink, ErpProductWithSummary } from "@/types/erp-products";
+import { useBomRecipes } from "@/hooks/useBomRecipes";
+import { BomListingBadge } from "@/components/insumos/BomListingBadge";
+import { ProductRecipeModal } from "@/components/insumos/ProductRecipeModal";
+import type { ListingBomCandidate, ProductRecipe } from "@/types/insumos";
 
 interface DailySalesTableProps {
   orders: MlSaleOrder[];
@@ -87,8 +91,13 @@ export function DailySalesTable({
   );
   const [draftShippedDate, setDraftShippedDate] = useState<string>("");
 
-  // Vínculos ERP (Produtos, Kits & Consumo de Bobinas PPF)
+  // Vínculos ERP + Ficha Técnica Unificada (BOM PEPS)
   const erpLinks = useErpListingLinks();
+  const bomRecipes = useBomRecipes();
+  const [bomModalState, setBomModalState] = useState<{
+    editingRecipe: ProductRecipe | null;
+    targetListing: ListingBomCandidate;
+  } | null>(null);
   const [erpDetailState, setErpDetailState] = useState<{
     product: ErpProductWithSummary;
     qty: number;
@@ -815,11 +824,60 @@ export function DailySalesTable({
                           )}
                         </div>
 
-                        {/* Vínculo ERP: Custo do Produto/Kit & Consumo da Bobina PPF nesta venda */}
-                        {erpLinks.schemaReady && (() => {
-                          const matchedLink =
-                            erpLinks.linkByExternalId.get((order.mlb_id || "").toUpperCase()) ??
-                            null;
+                        {/* Vínculo Ficha Técnica (BOM PEPS) ou Legado ERP */}
+                        {(() => {
+                          const matchedBom = bomRecipes.schemaReady
+                            ? bomRecipes.findRecipe([order.mlb_id], order.sku)
+                            : null;
+                          const matchedLink = erpLinks.schemaReady
+                            ? erpLinks.linkByExternalId.get((order.mlb_id || "").toUpperCase()) ??
+                              null
+                            : null;
+
+                          if (bomRecipes.schemaReady && (matchedBom || !matchedLink)) {
+                            const unitGross =
+                              order.quantity > 0
+                                ? order.gross_sale_amount / order.quantity
+                                : order.gross_sale_amount;
+                            const unitNet =
+                              order.quantity > 0
+                                ? order.seller_transfer_profit / order.quantity
+                                : order.seller_transfer_profit;
+
+                            return (
+                              <BomListingBadge
+                                recipe={matchedBom}
+                                saleQuantity={order.quantity}
+                                onClick={() =>
+                                  setBomModalState({
+                                    editingRecipe: matchedBom,
+                                    targetListing: {
+                                      external_listing_id: order.mlb_id.toUpperCase(),
+                                      platform:
+                                        order.platform === "shopee" ? "shopee" : "mercadolivre",
+                                      store_key: order.store_key || null,
+                                      store_name: order.store_name || "Mercado Livre",
+                                      sku: order.sku || null,
+                                      variation_name: null,
+                                      channel_label: null,
+                                      sibling_listing_ids: [],
+                                      title: order.product_title,
+                                      thumbnail_url: order.product_thumbnail || null,
+                                      price: Number(unitGross.toFixed(2)),
+                                      sale_fee_amount: 0,
+                                      shipping_cost: 0,
+                                      net_receive_estimate: Number(unitNet.toFixed(2)),
+                                      available_quantity: 1,
+                                      sold_quantity: order.quantity,
+                                      status: "active",
+                                    },
+                                  })
+                                }
+                              />
+                            );
+                          }
+
+                          if (!erpLinks.schemaReady) return null;
                           return (
                             <ErpListingLinkBadge
                               link={matchedLink}
@@ -1233,6 +1291,19 @@ export function DailySalesTable({
         quantityMultiplier={erpDetailState?.qty ?? 1}
         contextLabel={erpDetailState?.contextLabel}
         onClose={() => setErpDetailState(null)}
+      />
+
+      <ProductRecipeModal
+        open={Boolean(bomModalState)}
+        materials={bomRecipes.materials}
+        existingRecipes={bomRecipes.recipes}
+        editingRecipe={bomModalState?.editingRecipe ?? null}
+        targetListing={bomModalState?.targetListing ?? null}
+        onClose={() => setBomModalState(null)}
+        onSaved={() => {
+          bomRecipes.refresh();
+          onRefresh();
+        }}
       />
     </div>
   );
