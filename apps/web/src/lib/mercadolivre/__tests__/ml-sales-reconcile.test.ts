@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyPackShippingProration,
+  extractSaleFeeCampaignRebate,
   reconcileOrderFinancials,
   type ExtractedOrderDraft,
 } from "../financial-reconciliation";
@@ -245,6 +246,7 @@ test("carrinho multi-item (Pack #2000015487297721): rateia frete único de R$ 16
     mp_release_status: "pending",
     shipment_fallback_seller_cost: 16.4,
     has_consolidated_pack_payment: false,
+    used_shipment_cost_fallback: fin.usedShipmentCostFallback,
   });
 
   const drafts = [makeDraft(1, 55.95, fin1), makeDraft(2, 54.05, fin2)];
@@ -307,4 +309,332 @@ test("venda sem pack com frete do comprador embutido no mesmo pagamento (Ítalo 
   assert.equal(result.mlShippingCost, 12.95);
   assert.equal(result.mlPromoRebate, 0);
   assert.equal(result.mpNetReleased, 53.01);
+});
+
+test("venda real #2000016375455089 (Loja RN R$ 62,01): frete CXDE diferido (R$ 8,15 fora de charges_details) e promoção 100% seller concilia repasse exato R$ 46,42", () => {
+  // Arrange — payload real retornado pela API ML/MP para subpedido #2000019907303912
+  const rebate = extractSaleFeeCampaignRebate({
+    details: [
+      {
+        type: "discount",
+        items: [{ id: "MLB5577879441", quantity: 1, amounts: { seller: 6.89, total: 6.89 } }],
+        supplier: { funding_mode: "seller", offer_id: "OFFER-MLB5577879441-14436079560" },
+      },
+    ],
+  });
+
+  const result = reconcileOrderFinancials({
+    grossSaleAmount: 62.01,
+    orderItemsSaleFeeTotal: 7.44,
+    shipmentSellerCost: 8.15,
+    shipmentBuyerCreditToSeller: 0,
+    saleFeeCampaignRebate: rebate,
+    payments: [
+      {
+        id: 191503367007,
+        status: "approved",
+        transaction_amount: 62.01,
+        shipping_amount: 0,
+        transaction_details: {
+          net_received_amount: 54.57,
+          total_paid_amount: 62.01,
+        },
+        charges_details: [
+          {
+            name: "mp_processing_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "mp" },
+            amounts: { original: 0.06, refunded: 0 },
+          },
+          {
+            name: "ml_sale_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "ml" },
+            amounts: { original: 7.38, refunded: 0 },
+          },
+        ],
+      },
+    ],
+  });
+
+  // Assert
+  assert.equal(rebate, 0);
+  assert.equal(result.mlCommissionAmount, 7.44);
+  assert.equal(result.mlCommissionPct, 12);
+  assert.equal(result.mlShippingCost, 8.15);
+  assert.equal(result.mlPromoRebate, 0);
+  assert.equal(result.mpNetReleased, 46.42);
+  assert.equal(result.usedShipmentCostFallback, true);
+});
+
+test("venda real #2000016099518793 (Loja SANTFELICE R$ 48,74): recompõe comissão bruta R$ 5,85 (12%) + estorno campanha +R$ 0,66 (sale_fee) e desconta frete CXDE R$ 6,85 => repasse R$ 36,70", () => {
+  // Arrange — payload real retornado pela API ML/MP para subpedido #2000019601515866
+  const rebate = extractSaleFeeCampaignRebate({
+    details: [
+      {
+        type: "discount",
+        items: [{ id: "MLB7433095648", quantity: 1, amounts: { seller: 3.5, total: 4.16 } }],
+        supplier: { funding_mode: "sale_fee", offer_id: "OFFER-MLB7433095648-14130846492" },
+      },
+    ],
+  });
+
+  const result = reconcileOrderFinancials({
+    grossSaleAmount: 48.74,
+    orderItemsSaleFeeTotal: 5.19,
+    shipmentSellerCost: 6.85,
+    shipmentBuyerCreditToSeller: 0,
+    saleFeeCampaignRebate: rebate,
+    payments: [
+      {
+        id: 188968740853,
+        status: "approved",
+        transaction_amount: 48.74,
+        shipping_amount: 0,
+        transaction_details: {
+          net_received_amount: 43.55,
+          total_paid_amount: 48.74,
+        },
+        charges_details: [
+          {
+            name: "mp_processing_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "mp" },
+            amounts: { original: 0.04, refunded: 0 },
+          },
+          {
+            name: "ml_sale_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "ml" },
+            amounts: { original: 5.15, refunded: 0 },
+          },
+        ],
+      },
+    ],
+  });
+
+  // Assert
+  assert.equal(rebate, 0.66);
+  assert.equal(result.mlCommissionAmount, 5.85);
+  assert.equal(result.mlCommissionPct, 12);
+  assert.equal(result.mlShippingCost, 6.85);
+  assert.equal(result.mlPromoRebate, 0.66);
+  assert.equal(result.mpNetReleased, 36.7);
+  // Paridade exata com o trigger PostgreSQL: gross - comm - ship + rebate
+  const triggerTransferProfit = Number(
+    (
+      48.74 -
+      result.mlCommissionAmount -
+      result.mlShippingCost +
+      result.mlPromoRebate
+    ).toFixed(2)
+  );
+  assert.equal(triggerTransferProfit, 36.7);
+});
+
+test("frete do comprador pago em total_paid_amount com shipping_amount = 0 (#2000017781704224 e #2000017695858870): usa custo real do vendedor sem gerar falso estorno", () => {
+  // 1) Pedido #2000017781704224 (R$ 65,45 + R$ 12,99 comprador => shp_cross_docking = 20,74, sellerCost = 7,75)
+  const res1 = reconcileOrderFinancials({
+    grossSaleAmount: 65.45,
+    orderItemsSaleFeeTotal: 7.85,
+    shipmentSellerCost: 7.75,
+    shipmentBuyerCreditToSeller: 0,
+    saleFeeCampaignRebate: 0,
+    payments: [
+      {
+        id: 172295401720,
+        status: "approved",
+        transaction_amount: 65.45,
+        shipping_amount: 0,
+        transaction_details: {
+          net_received_amount: 49.85,
+          total_paid_amount: 78.44,
+        },
+        charges_details: [
+          {
+            name: "shp_cross_docking",
+            type: "shipping",
+            accounts: { from: "collector", to: "1745333938" },
+            amounts: { original: 20.74, refunded: 0 },
+          },
+          {
+            name: "mp_processing_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "mp" },
+            amounts: { original: 0.07, refunded: 0 },
+          },
+          {
+            name: "ml_sale_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "ml" },
+            amounts: { original: 7.78, refunded: 0 },
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(res1.mlCommissionAmount, 7.85);
+  assert.equal(res1.mlShippingCost, 7.75);
+  assert.equal(res1.mlPromoRebate, 0);
+  assert.equal(res1.mpNetReleased, 49.85);
+
+  // 2) Pedido #2000017695858870 (R$ 37,49 + estorno sale_fee R$ 0,84 + frete comprador R$ 4,99 com shipping_amount = 0)
+  const rebate2 = extractSaleFeeCampaignRebate({
+    details: [
+      {
+        type: "discount",
+        items: [{ id: "MLB4728403307", quantity: 1, amounts: { seller: 7.57, total: 8.41 } }],
+        supplier: { funding_mode: "sale_fee" },
+      },
+    ],
+  });
+  const res2 = reconcileOrderFinancials({
+    grossSaleAmount: 37.49,
+    orderItemsSaleFeeTotal: 3.47,
+    shipmentSellerCost: 6.85,
+    shipmentBuyerCreditToSeller: 0,
+    saleFeeCampaignRebate: rebate2,
+    payments: [
+      {
+        id: 171519895930,
+        status: "approved",
+        transaction_amount: 37.49,
+        shipping_amount: 0,
+        transaction_details: {
+          net_received_amount: 27.17,
+          total_paid_amount: 47.07,
+        },
+        charges_details: [
+          {
+            name: "financing_transfer",
+            type: "fee",
+            accounts: { from: "payer", to: "collector" },
+            amounts: { original: 4.59, refunded: 0 },
+          },
+          {
+            name: "financing_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "mp" },
+            amounts: { original: 4.59, refunded: 0 },
+          },
+          {
+            name: "shp_cross_docking",
+            type: "shipping",
+            accounts: { from: "collector", to: "1745333938" },
+            amounts: { original: 11.84, refunded: 0 },
+          },
+          {
+            name: "mp_processing_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "mp" },
+            amounts: { original: 0.83, refunded: 0 },
+          },
+          {
+            name: "ml_sale_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "ml" },
+            amounts: { original: 2.64, refunded: 0 },
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(rebate2, 0.84);
+  assert.equal(res2.mlCommissionAmount, 4.31);
+  assert.equal(res2.mlShippingCost, 6.85);
+  assert.equal(res2.mlPromoRebate, 0.84);
+  assert.equal(res2.mpNetReleased, 27.17);
+});
+
+test("carrinho multi-item CXDE (nenhum pagamento com shp_* em charges_details): rateia frete único sem duplicar nos 2 itens", () => {
+  const finA = reconcileOrderFinancials({
+    grossSaleAmount: 60,
+    orderItemsSaleFeeTotal: 7.2,
+    shipmentSellerCost: 16.4,
+    payments: [
+      {
+        id: 101,
+        status: "approved",
+        transaction_amount: 60,
+        transaction_details: { net_received_amount: 52.8, total_paid_amount: 60 },
+        charges_details: [
+          {
+            name: "ml_sale_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "ml" },
+            amounts: { original: 7.2, refunded: 0 },
+          },
+        ],
+      },
+    ],
+  });
+
+  const finB = reconcileOrderFinancials({
+    grossSaleAmount: 40,
+    orderItemsSaleFeeTotal: 4.8,
+    shipmentSellerCost: 16.4,
+    payments: [
+      {
+        id: 102,
+        status: "approved",
+        transaction_amount: 40,
+        transaction_details: { net_received_amount: 35.2, total_paid_amount: 40 },
+        charges_details: [
+          {
+            name: "ml_sale_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "ml" },
+            amounts: { original: 4.8, refunded: 0 },
+          },
+        ],
+      },
+    ],
+  });
+
+  const buildDraft = (
+    id: number,
+    gross: number,
+    fin: ReturnType<typeof reconcileOrderFinancials>
+  ): ExtractedOrderDraft => ({
+    ml_order_id: id,
+    ml_pack_id: 2000099999999999,
+    ml_shipment_id: 48999999999,
+    ml_seller_id: "3398590895",
+    store_name: "SANTFELICE",
+    order_date: "2026-12-01T12:00:00Z",
+    shipping_deadline: null,
+    status: "paid",
+    cancellation_reason: null,
+    mlb_id: "MLB1",
+    sku: null,
+    product_title: "Item Pack CXDE",
+    product_thumbnail: null,
+    permalink: null,
+    quantity: 1,
+    buyer_name: "Comprador",
+    buyer_document: null,
+    is_business_buyer: false,
+    gross_sale_amount: gross,
+    ml_commission_pct: fin.mlCommissionPct,
+    ml_commission_amount: fin.mlCommissionAmount,
+    ml_shipping_cost: fin.mlShippingCost,
+    ml_promo_rebate: fin.mlPromoRebate,
+    mp_net_released: fin.mpNetReleased,
+    mp_release_date: null,
+    mp_release_status: "pending",
+    shipment_fallback_seller_cost: 16.4,
+    has_consolidated_pack_payment: false,
+    used_shipment_cost_fallback: fin.usedShipmentCostFallback,
+  });
+
+  const drafts = [buildDraft(101, 60, finA), buildDraft(102, 40, finB)];
+  applyPackShippingProration(drafts);
+
+  // Rateio 60%/40% de R$ 16,40 => R$ 9,84 + R$ 6,56 = R$ 16,40; Repasse total = (52,80 + 35,20) - 16,40 = R$ 71,60
+  assert.equal(drafts[0].ml_shipping_cost, 9.84);
+  assert.equal(drafts[1].ml_shipping_cost, 6.56);
+  assert.equal(drafts[0].mp_net_released, 42.96);
+  assert.equal(drafts[1].mp_net_released, 28.64);
 });

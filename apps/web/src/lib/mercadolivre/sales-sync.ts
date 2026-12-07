@@ -26,10 +26,14 @@ import { loadErpWorkspaceData } from "@/lib/erp/erp-repository";
 import type { ErpListingLink } from "@/types/erp-products";
 import {
   applyPackShippingProration,
+  extractSaleFeeCampaignRebate,
   reconcileOrderFinancials,
   type ExtractedOrderDraft,
   type RawChargeDetail,
   type RawFeeDetail,
+  type RawOrderDiscountDetail,
+  type RawOrderDiscountItem,
+  type RawOrderDiscountsResponse,
   type RawPaymentDetail,
 } from "./financial-reconciliation";
 
@@ -52,6 +56,7 @@ import {
 export {
   applyPackShippingProration,
   clampSyncDateRangeToToday,
+  extractSaleFeeCampaignRebate,
   extractShipmentDatesAndLogistics,
   isLegacyManualNoonTimestamp,
   normalizeManualShippedAtInput,
@@ -62,6 +67,9 @@ export {
   type ExtractedOrderDraft,
   type RawChargeDetail,
   type RawFeeDetail,
+  type RawOrderDiscountDetail,
+  type RawOrderDiscountItem,
+  type RawOrderDiscountsResponse,
   type RawPaymentDetail,
   type RawShipmentDetail,
   type RawShipmentHistoryEntry,
@@ -255,6 +263,7 @@ interface RawMlOrderDetail {
   shipping?: { id?: number | null };
   order_items?: RawMlOrderItem[];
   payments?: RawMlPaymentSummary[];
+  seller?: { id?: number | string };
   buyer?: {
     id?: number;
     nickname?: string;
@@ -700,6 +709,12 @@ export async function extractSingleOrder(
   if (!orderRes.ok || !orderRes.data) return null;
 
   const order = orderRes.data;
+  if (
+    order.seller?.id != null &&
+    String(order.seller.id) !== String(account.seller_id)
+  ) {
+    return null;
+  }
   const items = Array.isArray(order.order_items) ? order.order_items : [];
   const firstItem = items[0]?.item;
 
@@ -739,15 +754,28 @@ export async function extractSingleOrder(
     )
   );
 
-  // Busca pagamentos detalhados em paralelo
+  // Busca pagamentos detalhados e eventuais descontos/subsídios de campanha (`order_has_discount`) em paralelo
+  const orderTags = Array.isArray(order.tags) ? order.tags : [];
   const rawPaymentSummaries = Array.isArray(order.payments) ? order.payments : [];
   const paymentPromises = rawPaymentSummaries
     .filter((ps) => ps?.id != null)
     .map((ps) => fetchPaymentDetail(ps.id, account, tokenRef));
-  const resolvedPayments = await Promise.all(paymentPromises);
+  const discountsPromise = orderTags.includes("order_has_discount")
+    ? mlReadOnlyGet<RawOrderDiscountsResponse>(
+        `${ML_API_BASE}/orders/${orderId}/discounts`,
+        account,
+        tokenRef
+      )
+    : Promise.resolve({ ok: false, status: 0, data: null });
+
+  const [resolvedPayments, discountsRes] = await Promise.all([
+    Promise.all(paymentPromises),
+    discountsPromise,
+  ]);
   const paymentDetails = resolvedPayments.filter(
     (p): p is RawPaymentDetail => p !== null
   );
+  const saleFeeCampaignRebate = extractSaleFeeCampaignRebate(discountsRes.data);
 
   const orderPaymentIdSet = new Set(
     rawPaymentSummaries
@@ -913,7 +941,7 @@ export async function extractSingleOrder(
           : [];
         const matchedSender =
           senders.find((s) => String(s?.user_id ?? "") === String(account.seller_id)) ??
-          senders[0];
+          (senders.length === 1 && senders[0]?.user_id == null ? senders[0] : undefined);
 
         if (matchedSender) {
           shipmentSellerCost = round2(Number(matchedSender.cost || 0));
@@ -1050,6 +1078,7 @@ export async function extractSingleOrder(
     payments: paymentDetails,
     shipmentSellerCost,
     shipmentBuyerCreditToSeller: shipmentBuyerCredit,
+    saleFeeCampaignRebate,
   });
 
   return {
@@ -1088,6 +1117,7 @@ export async function extractSingleOrder(
         : financials.mpReleaseStatus,
     shipment_fallback_seller_cost: shipmentSellerCost,
     has_consolidated_pack_payment: financials.hasConsolidatedPackPayment,
+    used_shipment_cost_fallback: financials.usedShipmentCostFallback,
   };
 }
 
@@ -1220,6 +1250,59 @@ export async function syncMercadoLivreSales(params: {
       );
 
       const drafts = extracted.filter((d): d is ExtractedOrderDraft => d !== null);
+
+      // Se algum pedido com fallback de frete (`CXDE`) pertence a um `ml_pack_id` com apenas 1 item no lote atual,
+      // confere `/packs/{id}` para garantir que eventuais irmãos do mesmo vendedor entrem no rateio sem duplicar frete.
+      const draftIdSet = new Set(drafts.map((d) => d.ml_order_id));
+      const packCounts = new Map<number, number>();
+      for (const d of drafts) {
+        if (d.ml_pack_id) {
+          packCounts.set(d.ml_pack_id, (packCounts.get(d.ml_pack_id) ?? 0) + 1);
+        }
+      }
+      const fallbackSinglePacks = Array.from(
+        new Set(
+          drafts
+            .filter(
+              (d) =>
+                d.ml_pack_id != null &&
+                d.used_shipment_cost_fallback &&
+                (packCounts.get(d.ml_pack_id) ?? 0) === 1
+            )
+            .map((d) => d.ml_pack_id as number)
+        )
+      );
+
+      if (fallbackSinglePacks.length > 0) {
+        const missingSiblingIds = new Set<number>();
+        await mapWithConcurrency(fallbackSinglePacks, CONCURRENCY, async (packId) => {
+          const packRes = await mlReadOnlyGet<{ orders?: Array<{ id?: number }> }>(
+            `${ML_API_BASE}/packs/${packId}`,
+            account,
+            tokenRef
+          );
+          for (const o of packRes.data?.orders ?? []) {
+            const sid = Number(o?.id);
+            if (Number.isSafeInteger(sid) && sid > 0 && !draftIdSet.has(sid)) {
+              missingSiblingIds.add(sid);
+            }
+          }
+        });
+
+        if (missingSiblingIds.size > 0) {
+          const siblingDrafts = await mapWithConcurrency(
+            Array.from(missingSiblingIds),
+            CONCURRENCY,
+            (sid) => extractSingleOrder(sid, account, tokenRef, shipmentCache)
+          );
+          for (const sd of siblingDrafts) {
+            if (sd && !draftIdSet.has(sd.ml_order_id)) {
+              draftIdSet.add(sd.ml_order_id);
+              drafts.push(sd);
+            }
+          }
+        }
+      }
 
       // Aplica rateio proporcional de frete para carrinhos com múltiplos pedidos
       applyPackShippingProration(drafts);
