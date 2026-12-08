@@ -162,7 +162,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ success: false, error: "Pedido ML não encontrado." }, { status: 404 });
       }
 
-      const { data: rpcRes, error: rpcErr } = await admin.rpc("fn_process_sale_bom_fifo", {
+      const baseMlParams = {
         p_organization_id: ctx.organizationId ?? null,
         p_user_id: ctx.userId,
         p_platform: "mercadolivre",
@@ -178,7 +178,26 @@ export async function POST(request: NextRequest) {
         p_quantity: order.quantity,
         p_costs_manually_edited: false,
         p_force_retroactive: true,
+      };
+
+      const mlStoreKey =
+        order.ml_seller_id && String(order.ml_seller_id).trim().length > 0
+          ? `mercadolivre:${String(order.ml_seller_id).trim()}`
+          : "";
+
+      let { data: rpcRes, error: rpcErr } = await admin.rpc("fn_process_sale_bom_fifo", {
+        ...baseMlParams,
+        p_store_key: mlStoreKey,
+        p_assigned_seller_id: order.assigned_seller_id ?? null,
+        p_reallocate_on_scope_change: true,
       });
+
+      if (rpcErr && rpcErr.message.includes("fn_process_sale_bom_fifo")) {
+        ({ data: rpcRes, error: rpcErr } = await admin.rpc(
+          "fn_process_sale_bom_fifo",
+          baseMlParams
+        ));
+      }
 
       if (rpcErr) throw new Error(rpcErr.message);
       return NextResponse.json({ success: true, result: rpcRes });
@@ -196,7 +215,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { data: shRpcRes, error: shRpcErr } = await admin.rpc("fn_process_sale_bom_fifo", {
+    const baseShopeeParams = {
       p_organization_id: ctx.organizationId ?? null,
       p_user_id: ctx.userId,
       p_platform: "shopee",
@@ -212,7 +231,26 @@ export async function POST(request: NextRequest) {
       p_quantity: shOrder.quantity,
       p_costs_manually_edited: false,
       p_force_retroactive: true,
+    };
+
+    const shopeeStoreKey =
+      shOrder.shop_id && String(shOrder.shop_id).trim().length > 0
+        ? `shopee:${String(shOrder.shop_id).trim()}`
+        : "";
+
+    let { data: shRpcRes, error: shRpcErr } = await admin.rpc("fn_process_sale_bom_fifo", {
+      ...baseShopeeParams,
+      p_store_key: shopeeStoreKey,
+      p_assigned_seller_id: shOrder.assigned_seller_id ?? null,
+      p_reallocate_on_scope_change: true,
     });
+
+    if (shRpcErr && shRpcErr.message.includes("fn_process_sale_bom_fifo")) {
+      ({ data: shRpcRes, error: shRpcErr } = await admin.rpc(
+        "fn_process_sale_bom_fifo",
+        baseShopeeParams
+      ));
+    }
 
     if (shRpcErr) throw new Error(shRpcErr.message);
     return NextResponse.json({ success: true, result: shRpcRes });

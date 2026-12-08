@@ -12,11 +12,18 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import type { BatchTraceabilityDetails } from "@/types/insumos";
+import type {
+  BatchTraceabilityDetails,
+  InsumosSellerOption,
+  InsumosStoreOption,
+} from "@/types/insumos";
 import { formatBaseQuantity } from "@/lib/insumos/unit-conversions";
+import { BatchScopeBadges } from "./BatchScopeSelector";
 
 interface BatchTraceabilityDrawerProps {
   batchId: string | null;
+  stores: InsumosStoreOption[];
+  sellers: InsumosSellerOption[];
   onClose: () => void;
 }
 
@@ -29,6 +36,8 @@ function formatBRL(v: number): string {
 
 export function BatchTraceabilityDrawer({
   batchId,
+  stores,
+  sellers,
   onClose,
 }: BatchTraceabilityDrawerProps) {
   const [loading, setLoading] = useState(false);
@@ -125,6 +134,18 @@ export function BatchTraceabilityDrawer({
             <>
               {/* Barra de Progresso Física do Lote */}
               <div className="bg-white border border-slate-200 rounded p-4 space-y-3">
+                <div className="flex flex-wrap items-center gap-1.5 pb-1 border-b border-slate-100">
+                  <span className="text-[10px] font-bold text-slate-500 uppercase mr-1">
+                    Escopo do Lote:
+                  </span>
+                  <BatchScopeBadges
+                    targetStoreKeys={details.target_store_keys}
+                    targetSellerIds={details.target_seller_ids}
+                    stores={stores}
+                    sellers={sellers}
+                  />
+                </div>
+
                 <div className="flex items-center justify-between">
                   <div>
                     <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
@@ -270,7 +291,9 @@ export function BatchTraceabilityDrawer({
                                 </div>
                                 <div className="text-[10px] text-slate-400">
                                   {new Date(h.order_date).toLocaleDateString("pt-BR")} •{" "}
-                                  {h.platform === "shopee" ? "Shopee" : "ML"}
+                                  {h.order_store_name ||
+                                    (h.platform === "shopee" ? "Shopee" : "ML")}
+                                  {h.order_seller_name ? ` • ${h.order_seller_name}` : ""}
                                 </div>
                               </td>
                               <td className="py-2 px-3 max-w-[210px]">
@@ -291,7 +314,9 @@ export function BatchTraceabilityDrawer({
                                 {isRev && (
                                   <div className="inline-flex items-center gap-0.5 text-[9px] text-amber-700 font-sans font-bold ml-1">
                                     <RotateCcw className="w-2.5 h-2.5" />
-                                    Estornado
+                                    {h.reversal_type === "scope_reallocation"
+                                      ? "Realocado (Vendedor)"
+                                      : "Estornado"}
                                   </div>
                                 )}
                               </td>

@@ -2,7 +2,13 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { Calculator, Check, Loader2, PackagePlus, X } from "lucide-react";
-import type { InsumosSupplierOption, RawMaterial } from "@/types/insumos";
+import type {
+  InsumosSellerOption,
+  InsumosStoreOption,
+  InsumosSupplierOption,
+  RawMaterial,
+} from "@/types/insumos";
+import { BatchScopeSelector } from "./BatchScopeSelector";
 import {
   calculateBatchYieldUnits,
   calculateCoilAreaMm2,
@@ -16,6 +22,10 @@ interface MaterialBatchPurchaseModalProps {
   materials: RawMaterial[];
   preselectedMaterial: RawMaterial | null;
   suppliers: InsumosSupplierOption[];
+  stores: InsumosStoreOption[];
+  sellers: InsumosSellerOption[];
+  defaultStoreKeys?: string[];
+  defaultSellerIds?: string[];
   onClose: () => void;
   onSaved: () => void;
 }
@@ -25,6 +35,10 @@ export function MaterialBatchPurchaseModal({
   materials,
   preselectedMaterial,
   suppliers,
+  stores,
+  sellers,
+  defaultStoreKeys = [],
+  defaultSellerIds = [],
   onClose,
   onSaved,
 }: MaterialBatchPurchaseModalProps) {
@@ -54,6 +68,10 @@ export function MaterialBatchPurchaseModal({
   const [isOpenedLot, setIsOpenedLot] = useState(false);
   const [saldoRestanteDisplay, setSaldoRestanteDisplay] = useState("");
 
+  // Direcionamento opcional por Loja(s) e Vendedor(es)
+  const [targetStoreKeys, setTargetStoreKeys] = useState<string[]>([]);
+  const [targetSellerIds, setTargetSellerIds] = useState<string[]>([]);
+
   // Simulador rápido
   const [simCutWidthCm, setSimCutWidthCm] = useState("20");
   const [simCutLengthCm, setSimCutLengthCm] = useState("100");
@@ -70,10 +88,13 @@ export function MaterialBatchPurchaseModal({
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setTargetStoreKeys(defaultStoreKeys);
+    setTargetSellerIds(defaultSellerIds);
     const target = preselectedMaterial ?? activeMaterials[0] ?? null;
     if (target) {
       applyMaterialDefaults(target);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, preselectedMaterial, activeMaterials]);
 
   function applyMaterialDefaults(mat: RawMaterial) {
@@ -217,6 +238,8 @@ export function MaterialBatchPurchaseModal({
           largura_cm: selectedMaterial.unidade_base === "mm2" ? parsedLargura : null,
           comprimento_m:
             selectedMaterial.unidade_base === "mm2" ? parsedComprM * parsedMulti : null,
+          target_store_keys: targetStoreKeys,
+          target_seller_ids: targetSellerIds,
         }),
       });
 
@@ -556,6 +579,16 @@ export function MaterialBatchPurchaseModal({
               )}
             </div>
           )}
+
+          {/* Direcionamento do Lote para Lojas e Vendedores */}
+          <BatchScopeSelector
+            stores={stores}
+            sellers={sellers}
+            selectedStoreKeys={targetStoreKeys}
+            selectedSellerIds={targetSellerIds}
+            onChangeStoreKeys={setTargetStoreKeys}
+            onChangeSellerIds={setTargetSellerIds}
+          />
 
           {/* Calculadora Automática de Rendimento */}
           {selectedMaterial && calculatedBaseQty > 0 && (

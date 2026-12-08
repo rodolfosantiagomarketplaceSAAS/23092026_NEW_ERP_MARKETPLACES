@@ -6,7 +6,7 @@ import type {
   RawMaterialCategory,
   RawMaterialCostBucket,
   RecipeMeasureMode,
-} from "@/types/insumos";
+} from "../../types/insumos";
 
 export function roundNum(value: number, decimals: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -293,6 +293,228 @@ export function getDefaultUnitAndBucketForCategory(cat: RawMaterialCategory): {
     case "outros":
       return { unidade_base: "un", cost_bucket: "material" };
   }
+}
+
+export type BatchScopeTargetLike = Pick<
+  MaterialBatch,
+  "target_store_keys" | "target_seller_ids"
+>;
+
+export interface SaleScopeContext {
+  storeKey?: string | null;
+  sellerId?: string | null;
+}
+
+/**
+ * Calcula o nível de especificidade do lote para ordenação PEPS escopada:
+ *   3 = Loja específica + Vendedor específico
+ *   2 = Vendedor específico (todas as lojas)
+ *   1 = Loja específica (todos os vendedores)
+ *   0 = Uso Geral (todas as lojas e vendedores)
+ */
+export function getBatchScopeSpecificity(batch: BatchScopeTargetLike): number {
+  const hasStores = (batch.target_store_keys?.length ?? 0) > 0;
+  const hasSellers = (batch.target_seller_ids?.length ?? 0) > 0;
+  return (hasStores ? 1 : 0) + (hasSellers ? 2 : 0);
+}
+
+export function isGeneralPurposeBatch(batch: BatchScopeTargetLike): boolean {
+  return getBatchScopeSpecificity(batch) === 0;
+}
+
+/**
+ * Verifica se um lote pode atender uma venda com `(storeKey, sellerId)`.
+ * Espelha 1:1 a regra SQL em `public.fn_process_sale_bom_fifo`:
+ *  - Se o lote restringe lojas (`target_store_keys.length > 0`), a venda precisa ser de uma dessas lojas.
+ *  - Se o lote restringe vendedores (`target_seller_ids.length > 0`), a venda precisa ter um desses vendedores atribuído.
+ */
+export function isBatchEligibleForSaleScope(
+  batch: BatchScopeTargetLike,
+  scope: SaleScopeContext
+): boolean {
+  const stores = batch.target_store_keys ?? [];
+  const sellers = batch.target_seller_ids ?? [];
+  const cleanStore = (scope.storeKey ?? "").trim();
+  const cleanSeller = (scope.sellerId ?? "").trim();
+
+  const storeEligible =
+    stores.length === 0 || (cleanStore.length > 0 && stores.includes(cleanStore));
+  const sellerEligible =
+    sellers.length === 0 || (cleanSeller.length > 0 && sellers.includes(cleanSeller));
+
+  return storeEligible && sellerEligible;
+}
+
+/**
+ * Ordena lotes elegíveis priorizando especificidade (Loja+Vendedor > Vendedor > Loja > Uso Geral)
+ * e, dentro do mesmo nível, antiguidade estrita PEPS (`data_compra ASC, created_at ASC`).
+ */
+export function sortEligibleBatchesFifo<
+  T extends BatchScopeTargetLike & Pick<MaterialBatch, "data_compra" | "created_at">
+>(batches: T[]): T[] {
+  return [...batches].sort((a, b) => {
+    const specDiff = getBatchScopeSpecificity(b) - getBatchScopeSpecificity(a);
+    if (specDiff !== 0) return specDiff;
+    if (a.data_compra !== b.data_compra) {
+      return a.data_compra.localeCompare(b.data_compra);
+    }
+    return a.created_at.localeCompare(b.created_at);
+  });
+}
+
+export function findScopedFifoQueue(
+  batches: MaterialBatch[],
+  scope?: SaleScopeContext
+): MaterialBatch[] {
+  const active = batches.filter(
+    (b) => b.status === "ativo" && Number(b.quantidade_atual) > 0
+  );
+  if (!scope) {
+    return active.sort((a, b) => {
+      if (a.data_compra !== b.data_compra) {
+        return a.data_compra.localeCompare(b.data_compra);
+      }
+      return a.created_at.localeCompare(b.created_at);
+    });
+  }
+  return sortEligibleBatchesFifo(
+    active.filter((b) => isBatchEligibleForSaleScope(b, scope))
+  );
+}
+
+/**
+ * Avalia se um lote corresponde aos filtros visuais de Loja e Vendedor na tela `Insumos & Lotes PEPS`.
+ * - `"all"`: não restringe aquele eixo
+ * - `"general_only"`: exibe apenas lotes sem restrição naquele eixo (`length === 0`)
+ * - `<store_key | seller_id>`: exibe lotes direcionados àquela loja/vendedor (e opcionalmente lotes Uso Geral quando `includeGeneralFallback = true`)
+ */
+export function doesBatchMatchUiFilter(
+  batch: BatchScopeTargetLike,
+  filter: {
+    storeFilter: string;
+    sellerFilter: string;
+    includeGeneralFallback?: boolean;
+  }
+): boolean {
+  const stores = batch.target_store_keys ?? [];
+  const sellers = batch.target_seller_ids ?? [];
+  const includeFallback = Boolean(filter.includeGeneralFallback);
+
+  let storeOk = true;
+  if (filter.storeFilter === "general_only") {
+    storeOk = stores.length === 0;
+  } else if (filter.storeFilter && filter.storeFilter !== "all") {
+    storeOk =
+      stores.includes(filter.storeFilter) || (includeFallback && stores.length === 0);
+  }
+
+  let sellerOk = true;
+  if (filter.sellerFilter === "general_only") {
+    sellerOk = sellers.length === 0;
+  } else if (filter.sellerFilter && filter.sellerFilter !== "all") {
+    sellerOk =
+      sellers.includes(filter.sellerFilter) || (includeFallback && sellers.length === 0);
+  }
+
+  return storeOk && sellerOk;
+}
+
+export interface SimulatedBatchAllocationLine {
+  batchId: string | null;
+  codigoLote: string;
+  isDeficit: boolean;
+  quantityConsumed: number;
+  unitCostApplied: number;
+  totalCostApplied: number;
+}
+
+/**
+ * Simulador puro (determinístico) da alocação PEPS escopada para testes automatizados e validação de regras.
+ * Retorna as linhas consumidas (incluindo `AGUARDANDO-VENDEDOR` ou `RUPTURA-SEM-LOTE` em caso de déficit)
+ * e o novo estado imutável dos lotes após a baixa.
+ */
+export function simulateScopedFifoAllocation(params: {
+  batches: MaterialBatch[];
+  neededQuantity: number;
+  scope: SaleScopeContext;
+  fallbackUnitCost?: number;
+}): {
+  lines: SimulatedBatchAllocationLine[];
+  updatedBatches: MaterialBatch[];
+  totalCost: number;
+} {
+  let remaining = round4(Math.max(0, params.neededQuantity));
+  const cloneMap = new Map<string, MaterialBatch>(
+    params.batches.map((b) => [b.id, { ...b }])
+  );
+  const eligibleQueue = findScopedFifoQueue(
+    Array.from(cloneMap.values()),
+    params.scope
+  );
+  const lines: SimulatedBatchAllocationLine[] = [];
+  let lastUnitCost = params.fallbackUnitCost ?? 0;
+
+  for (const candidate of eligibleQueue) {
+    if (remaining <= 0.0001) break;
+    const live = cloneMap.get(candidate.id)!;
+    const take = round4(Math.min(live.quantidade_atual, remaining));
+    if (take <= 0) continue;
+
+    const nextBal = round4(Math.max(0, live.quantidade_atual - take));
+    const lineCost = round2(take * live.custo_unitario_calculado);
+    lastUnitCost = live.custo_unitario_calculado;
+
+    cloneMap.set(live.id, {
+      ...live,
+      quantidade_atual: nextBal <= 0.0001 ? 0 : nextBal,
+      status: nextBal <= 0.0001 ? "esgotado" : "ativo",
+      custo_consumido_acumulado: round2(live.custo_consumido_acumulado + lineCost),
+      pedidos_atendidos_count: live.pedidos_atendidos_count + 1,
+    });
+
+    lines.push({
+      batchId: live.id,
+      codigoLote: live.codigo_lote,
+      isDeficit: false,
+      quantityConsumed: take,
+      unitCostApplied: live.custo_unitario_calculado,
+      totalCostApplied: lineCost,
+    });
+
+    remaining = round4(remaining - take);
+  }
+
+  if (remaining > 0.0001) {
+    const cleanStore = (params.scope.storeKey ?? "").trim();
+    const cleanSeller = (params.scope.sellerId ?? "").trim();
+    const hasSellerRestrictedStock =
+      cleanSeller.length === 0 &&
+      Array.from(cloneMap.values()).some(
+        (b) =>
+          b.status === "ativo" &&
+          b.quantidade_atual > 0 &&
+          (b.target_seller_ids?.length ?? 0) > 0 &&
+          ((b.target_store_keys?.length ?? 0) === 0 ||
+            (cleanStore.length > 0 && b.target_store_keys.includes(cleanStore)))
+      );
+
+    const deficitCost = round2(remaining * lastUnitCost);
+    lines.push({
+      batchId: null,
+      codigoLote: hasSellerRestrictedStock ? "AGUARDANDO-VENDEDOR" : "RUPTURA-SEM-LOTE",
+      isDeficit: true,
+      quantityConsumed: remaining,
+      unitCostApplied: lastUnitCost,
+      totalCostApplied: deficitCost,
+    });
+  }
+
+  const totalCost = round2(lines.reduce((acc, l) => acc + l.totalCostApplied, 0));
+  return {
+    lines,
+    updatedBatches: params.batches.map((b) => cloneMap.get(b.id)!),
+    totalCost,
+  };
 }
 
 export function findCurrentFifoBatch(batches: MaterialBatch[]): MaterialBatch | null {

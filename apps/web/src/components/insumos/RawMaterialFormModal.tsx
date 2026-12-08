@@ -3,12 +3,15 @@
 import React, { useEffect, useState } from "react";
 import { Check, Layers, Loader2, X } from "lucide-react";
 import type {
+  InsumosSellerOption,
+  InsumosStoreOption,
   InsumosSupplierOption,
   RawMaterial,
   RawMaterialBaseUnit,
   RawMaterialCategory,
   RawMaterialCostBucket,
 } from "@/types/insumos";
+import { BatchScopeSelector } from "./BatchScopeSelector";
 import {
   calculateCoilAreaMm2,
   getDefaultUnitAndBucketForCategory,
@@ -22,6 +25,8 @@ interface RawMaterialFormModalProps {
   open: boolean;
   editingMaterial: RawMaterial | null;
   suppliers: InsumosSupplierOption[];
+  stores: InsumosStoreOption[];
+  sellers: InsumosSellerOption[];
   onClose: () => void;
   onSaved: () => void;
 }
@@ -45,6 +50,8 @@ export function RawMaterialFormModal({
   open,
   editingMaterial,
   suppliers,
+  stores,
+  sellers,
   onClose,
   onSaved,
 }: RawMaterialFormModalProps) {
@@ -78,6 +85,8 @@ export function RawMaterialFormModal({
   const [loteCustoTotal, setLoteCustoTotal] = useState("");
   const [loteQtdDireta, setLoteQtdDireta] = useState("1000");
   const [loteSaldoAtualAberto, setLoteSaldoAtualAberto] = useState("");
+  const [loteTargetStoreKeys, setLoteTargetStoreKeys] = useState<string[]>([]);
+  const [loteTargetSellerIds, setLoteTargetSellerIds] = useState<string[]>([]);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -133,6 +142,8 @@ export function RawMaterialFormModal({
       setLoteFornecedorLivre("");
       setLoteCustoTotal("");
       setLoteSaldoAtualAberto("");
+      setLoteTargetStoreKeys([]);
+      setLoteTargetSellerIds([]);
     }
   }, [open, editingMaterial]);
 
@@ -287,6 +298,8 @@ export function RawMaterialFormModal({
           quantidade_atual: finalCurrentQty,
           largura_cm: unidadeBase === "mm2" ? parsedWidth : null,
           comprimento_m: unidadeBase === "mm2" ? parsedLenM : null,
+          target_store_keys: loteTargetStoreKeys,
+          target_seller_ids: loteTargetSellerIds,
         };
       }
 
@@ -706,6 +719,18 @@ export function RawMaterialFormModal({
                       />
                     </div>
                   )}
+
+                  <div className="col-span-2 sm:col-span-3 pt-1">
+                    <BatchScopeSelector
+                      compact
+                      stores={stores}
+                      sellers={sellers}
+                      selectedStoreKeys={loteTargetStoreKeys}
+                      selectedSellerIds={loteTargetSellerIds}
+                      onChangeStoreKeys={setLoteTargetStoreKeys}
+                      onChangeSellerIds={setLoteTargetSellerIds}
+                    />
+                  </div>
                 </div>
               )}
             </div>

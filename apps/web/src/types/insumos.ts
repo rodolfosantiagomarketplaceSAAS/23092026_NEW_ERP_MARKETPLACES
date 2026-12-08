@@ -73,6 +73,8 @@ export interface MaterialBatch {
   custo_unitario_calculado: number;
   pedidos_atendidos_count: number;
   custo_consumido_acumulado: number;
+  target_store_keys: string[];
+  target_seller_ids: string[];
   status: MaterialBatchStatus;
   esgotado_em: string | null;
   legacy_ppf_lot_id: string | null;
@@ -151,7 +153,7 @@ export interface SaleMaterialConsumption {
   custo_total_aplicado: number;
   status: "consumed" | "reversed";
   reversed_at: string | null;
-  reversal_type: "auto_pre_shipment" | "manual_restock" | null;
+  reversal_type: "auto_pre_shipment" | "manual_restock" | "scope_reallocation" | null;
   reversal_reason: string | null;
   created_at: string;
 }
@@ -166,13 +168,15 @@ export interface BatchTraceabilityOrderHistoryItem {
   sku: string | null;
   product_title: string;
   order_status: string;
+  order_store_name?: string | null;
+  order_seller_name?: string | null;
   sale_quantity: number;
   quantidade_consumida: number;
   custo_total_aplicado: number;
   gross_sale_amount: number;
   net_operational_profit: number;
   status: "consumed" | "reversed";
-  reversal_type: "auto_pre_shipment" | "manual_restock" | null;
+  reversal_type: "auto_pre_shipment" | "manual_restock" | "scope_reallocation" | null;
 }
 
 export interface BatchTraceabilityDetails {
@@ -183,6 +187,8 @@ export interface BatchTraceabilityDetails {
   custo_total_pago: number;
   quantidade_inicial: number;
   quantidade_atual: number;
+  target_store_keys?: string[];
+  target_seller_ids?: string[];
   consumed_pct: number;
   remaining_pct: number;
   insumo_nome: string;
@@ -231,15 +237,24 @@ export interface InsumosStoreOption {
   account_name: string;
 }
 
+export interface InsumosSellerOption {
+  id: string;
+  name: string;
+  color_hex: string;
+  active: boolean;
+}
+
 export interface InsumosOverviewResponse {
   success: boolean;
   schemaReady: boolean;
+  batchTargetingSchemaReady?: boolean;
   legacyPpfCount: number;
   materials: RawMaterial[];
   batches: MaterialBatch[];
   recipes: ProductRecipe[];
   listings: ListingBomCandidate[];
   stores: InsumosStoreOption[];
+  sellers: InsumosSellerOption[];
   suppliers: InsumosSupplierOption[];
   fullSuppliers: ErpSupplier[];
   alerts: {
