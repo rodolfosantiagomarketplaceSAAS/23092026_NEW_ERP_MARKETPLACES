@@ -10,6 +10,10 @@ import {
   syncMercadoLivreOrderByShipment,
   syncMercadoLivreSingleOrderBySeller,
 } from "@/lib/mercadolivre/webhook-sync";
+import {
+  dispatchTelegramTaskNonBlocking,
+  handleMercadoLivreWebhookTelegramAlert,
+} from "@/lib/telegram-alerts";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -73,6 +77,15 @@ export async function POST(request: NextRequest) {
   const target = parseMlWebhookTarget(parsed.data);
 
   if (target.kind === "ignored") {
+    if (target.topic === "claims" || target.topic === "post_purchase") {
+      try {
+        await dispatchTelegramTaskNonBlocking(() =>
+          handleMercadoLivreWebhookTelegramAlert(parsed.data)
+        );
+      } catch {
+        // Isolamento total: erros no alerta do Telegram jamais afetam o webhook
+      }
+    }
     return NextResponse.json(
       { ok: true, ignored: true, reason: target.reason, topic: target.topic },
       { status: 200 }
@@ -85,6 +98,13 @@ export async function POST(request: NextRequest) {
         sellerId: target.sellerId,
         orderId: target.orderId,
       });
+      try {
+        await dispatchTelegramTaskNonBlocking(() =>
+          handleMercadoLivreWebhookTelegramAlert(parsed.data)
+        );
+      } catch {
+        // Isolamento total: erros no alerta do Telegram jamais afetam o webhook
+      }
       return NextResponse.json({ ok: true, kind: "order", ...outcome }, { status: 200 });
     }
 
