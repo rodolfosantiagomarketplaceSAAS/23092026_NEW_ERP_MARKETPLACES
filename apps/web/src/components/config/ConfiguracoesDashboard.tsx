@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { EXTENSION_VERSION, EXTENSION_UPDATED_AT } from "@/lib/extension/version";
 import { ShopeeImportModal } from "@/components/shopee/ShopeeImportModal";
+import { TelegramAlertsSettingsTab } from "@/components/config/TelegramAlertsSettingsTab";
 import {
   Key,
   Globe,
@@ -30,6 +31,7 @@ import {
   Pencil,
   FileSpreadsheet,
   Plus,
+  Send,
 } from "lucide-react";
 
 interface ConnectedStoreAccount {
@@ -70,9 +72,9 @@ const OAUTH_ERRORS: Record<string, string> = {
 };
 
 export function ConfiguracoesDashboard() {
-  const [activeTab, setActiveTab] = useState<"api" | "marketplaces" | "reprice" | "database">(
-    "marketplaces"
-  );
+  const [activeTab, setActiveTab] = useState<
+    "api" | "marketplaces" | "reprice" | "database" | "telegram"
+  >("marketplaces");
 
   // Estados de API & Extensão
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -520,6 +522,18 @@ export function ConfiguracoesDashboard() {
         >
           <Database className="w-3.5 h-3.5" />
           <span>Supabase & Webhooks</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab("telegram")}
+          className={`px-4 py-2 text-xs font-semibold border-b-2 flex items-center space-x-2 transition-colors ${
+            activeTab === "telegram"
+              ? "border-sky-600 text-sky-700 bg-white"
+              : "border-transparent text-slate-500 hover:text-slate-900 hover:border-slate-300"
+          }`}
+        >
+          <Send className="w-3.5 h-3.5" />
+          <span>Alertas Telegram</span>
         </button>
       </div>
 
@@ -1611,6 +1625,14 @@ export function ConfiguracoesDashboard() {
             </div>
           </div>
         </div>
+      )}
+
+      {activeTab === "telegram" && (
+        <TelegramAlertsSettingsTab
+          erpUrl={erpUrl}
+          mlAccounts={mlAccounts}
+          shopeeAccounts={shopeeAccounts}
+        />
       )}
 
       <ShopeeImportModal
