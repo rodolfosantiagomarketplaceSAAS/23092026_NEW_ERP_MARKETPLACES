@@ -2,7 +2,14 @@
 
 import React, { useEffect, useState } from "react";
 import { Check, Loader2, SlidersHorizontal, X } from "lucide-react";
-import type { InsumosSupplierOption, MaterialBatch, RawMaterial } from "@/types/insumos";
+import type {
+  InsumosSellerOption,
+  InsumosStoreOption,
+  InsumosSupplierOption,
+  MaterialBatch,
+  RawMaterial,
+} from "@/types/insumos";
+import { BatchScopeSelector } from "./BatchScopeSelector";
 import {
   formatBaseQuantity,
   linearMetersToMm2,
@@ -14,6 +21,8 @@ interface BatchEditAdjustModalProps {
   batch: MaterialBatch | null;
   material: RawMaterial | null;
   suppliers: InsumosSupplierOption[];
+  stores: InsumosStoreOption[];
+  sellers: InsumosSellerOption[];
   onClose: () => void;
   onSaved: () => void;
 }
@@ -23,6 +32,8 @@ export function BatchEditAdjustModal({
   batch,
   material,
   suppliers,
+  stores,
+  sellers,
   onClose,
   onSaved,
 }: BatchEditAdjustModalProps) {
@@ -36,6 +47,8 @@ export function BatchEditAdjustModal({
   const [fornecedor, setFornecedor] = useState("");
   const [custoTotalPago, setCustoTotalPago] = useState("");
   const [qtdInicialFriendly, setQtdInicialFriendly] = useState("");
+  const [targetStoreKeys, setTargetStoreKeys] = useState<string[]>([]);
+  const [targetSellerIds, setTargetSellerIds] = useState<string[]>([]);
   const [notas, setNotas] = useState("");
 
   const [saving, setSaving] = useState(false);
@@ -76,6 +89,8 @@ export function BatchEditAdjustModal({
     setFornecedor(batch.fornecedor || "");
     setCustoTotalPago(String(batch.custo_total_pago));
     setQtdInicialFriendly(String(baseToFriendly(batch.quantidade_inicial)));
+    setTargetStoreKeys(batch.target_store_keys ?? []);
+    setTargetSellerIds(batch.target_seller_ids ?? []);
     setNotas(batch.notas || "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, batch, material]);
@@ -124,6 +139,8 @@ export function BatchEditAdjustModal({
           fornecedor: fornecedor.trim() || chosenSup?.trade_name || null,
           custo_total_pago: parsedCost,
           quantidade_inicial: nextInitBase,
+          target_store_keys: targetStoreKeys,
+          target_seller_ids: targetSellerIds,
           notas: notas.trim() || null,
         };
       }
@@ -153,10 +170,10 @@ export function BatchEditAdjustModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-white border border-slate-300 rounded shadow-2xl overflow-hidden"
+        className="w-full max-w-lg bg-white border border-slate-300 rounded shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="bg-[#0F172A] text-white px-4 py-3 flex items-center justify-between">
+        <div className="bg-[#0F172A] text-white px-4 py-3 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="w-4 h-4 text-sky-400" />
             <div>
@@ -173,7 +190,7 @@ export function BatchEditAdjustModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-4 space-y-3.5 text-xs">
+        <form onSubmit={handleSubmit} className="p-4 space-y-3.5 text-xs overflow-y-auto">
           {error && (
             <div className="p-2 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[11px]">
               {error}
@@ -201,7 +218,7 @@ export function BatchEditAdjustModal({
                   : "text-slate-600"
               }`}
             >
-              Corrigir Compra / Valor
+              Compra / Loja &amp; Vendedor
             </button>
           </div>
 
@@ -367,6 +384,16 @@ export function BatchEditAdjustModal({
                   />
                 </div>
               </div>
+
+              <BatchScopeSelector
+                compact
+                stores={stores}
+                sellers={sellers}
+                selectedStoreKeys={targetStoreKeys}
+                selectedSellerIds={targetSellerIds}
+                onChangeStoreKeys={setTargetStoreKeys}
+                onChangeSellerIds={setTargetSellerIds}
+              />
             </div>
           )}
 

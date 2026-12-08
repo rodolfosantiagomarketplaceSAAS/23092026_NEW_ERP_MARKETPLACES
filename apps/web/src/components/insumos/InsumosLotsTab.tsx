@@ -7,7 +7,9 @@ import {
   AlertTriangle,
   Archive,
   Box,
+  Database,
   Download,
+  FilterX,
   Layers,
   Loader2,
   PackagePlus,
@@ -15,7 +17,9 @@ import {
   Plus,
   Search,
   SlidersHorizontal,
+  Store,
   Trash2,
+  Users,
   Wallet,
 } from "lucide-react";
 import type {
@@ -26,15 +30,19 @@ import type {
   RawMaterialCategory,
 } from "@/types/insumos";
 import {
+  doesBatchMatchUiFilter,
   formatBaseQuantity,
   formatCommercialUnitCost,
   getCategoryLabel,
   getCostBucketLabel,
+  round2,
+  sortEligibleBatchesFifo,
 } from "@/lib/insumos/unit-conversions";
 import { RawMaterialFormModal } from "./RawMaterialFormModal";
 import { MaterialBatchPurchaseModal } from "./MaterialBatchPurchaseModal";
 import { BatchTraceabilityDrawer } from "./BatchTraceabilityDrawer";
 import { BatchEditAdjustModal } from "./BatchEditAdjustModal";
+import { BatchScopeBadges } from "./BatchScopeSelector";
 
 interface InsumosLotsTabProps {
   overview: InsumosOverviewResponse;
@@ -58,7 +66,15 @@ export function InsumosLotsTab({
 }: InsumosLotsTabProps) {
   const [search, setSearch] = useState("");
   const [catFilter, setCatFilter] = useState<"all" | RawMaterialCategory | "alerts">("all");
+  const [storeFilter, setStoreFilter] = useState<string>("all");
+  const [sellerFilter, setSellerFilter] = useState<string>("all");
+  const [includeGeneralFallback, setIncludeGeneralFallback] = useState<boolean>(false);
   const [showExhaustedBatches, setShowExhaustedBatches] = useState(false);
+
+  const hasScopeFilter = storeFilter !== "all" || sellerFilter !== "all";
+  const hasSpecificScopeFilter =
+    (storeFilter !== "all" && storeFilter !== "general_only") ||
+    (sellerFilter !== "all" && sellerFilter !== "general_only");
 
   const [materialModalOpen, setMaterialModalOpen] = useState(false);
   const [editingMaterial, setEditingMaterial] = useState<RawMaterial | null>(null);
@@ -74,10 +90,68 @@ export function InsumosLotsTab({
   const [traceBatchId, setTraceBatchId] = useState<string | null>(null);
   const [importingLegacy, setImportingLegacy] = useState(false);
 
+  const scopedInventoryStats = useMemo(() => {
+    if (!hasScopeFilter) {
+      return {
+        inventoryValue: overview.kpis.totalInventoryValue,
+        activeBatchesCount: overview.kpis.totalActiveBatches,
+        materialsCount: overview.kpis.totalActiveMaterials,
+      };
+    }
+
+    let totalValue = 0;
+    let batchesCount = 0;
+    const matIds = new Set<string>();
+
+    for (const mat of overview.materials) {
+      if (!mat.ativo) continue;
+      for (const b of mat.batches ?? []) {
+        if (b.status !== "ativo" || Number(b.quantidade_atual) <= 0) continue;
+        if (
+          doesBatchMatchUiFilter(b, {
+            storeFilter,
+            sellerFilter,
+            includeGeneralFallback,
+          })
+        ) {
+          totalValue += Number(b.quantidade_atual) * Number(b.custo_unitario_calculado);
+          batchesCount += 1;
+          matIds.add(mat.id);
+        }
+      }
+    }
+
+    return {
+      inventoryValue: round2(totalValue),
+      activeBatchesCount: batchesCount,
+      materialsCount: matIds.size,
+    };
+  }, [
+    hasScopeFilter,
+    overview.kpis,
+    overview.materials,
+    storeFilter,
+    sellerFilter,
+    includeGeneralFallback,
+  ]);
+
   const filteredMaterials = useMemo(() => {
     const q = search.trim().toLowerCase();
     return overview.materials.filter((m) => {
       if (!m.ativo) return false;
+
+      if (hasScopeFilter) {
+        const hasMatchingBatch = (m.batches ?? []).some(
+          (b) =>
+            (showExhaustedBatches ? b.status !== "arquivado" : b.status === "ativo") &&
+            doesBatchMatchUiFilter(b, {
+              storeFilter,
+              sellerFilter,
+              includeGeneralFallback,
+            })
+        );
+        if (!hasMatchingBatch) return false;
+      }
 
       if (catFilter === "alerts") {
         const isBelowMin =
@@ -106,7 +180,16 @@ export function InsumosLotsTab({
         )
       );
     });
-  }, [overview.materials, search, catFilter]);
+  }, [
+    overview.materials,
+    search,
+    catFilter,
+    hasScopeFilter,
+    storeFilter,
+    sellerFilter,
+    includeGeneralFallback,
+    showExhaustedBatches,
+  ]);
 
   async function handleImportLegacyPpf() {
     setImportingLegacy(true);
@@ -171,6 +254,21 @@ export function InsumosLotsTab({
 
   return (
     <div className="space-y-4">
+      {overview.batchTargetingSchemaReady === false && (
+        <div className="bg-amber-50 border border-amber-300 rounded p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>Nova atualização SQL disponível:</strong> execute{" "}
+              <code className="px-1.5 py-0.5 rounded bg-amber-100 font-mono text-[11px]">
+                supabase/migrations/20261207150000_add_store_and_seller_targeting_to_material_batches.sql
+              </code>{" "}
+              no SQL Editor do Supabase para gravar o direcionamento por Loja e Vendedor nos lotes.
+            </span>
+          </div>
+        </div>
+      )}
+
       {overview.legacyPpfCount > 0 && (
         <div className="bg-white border border-sky-200 rounded p-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs">
@@ -291,35 +389,151 @@ export function InsumosLotsTab({
           </div>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded p-3.5">
+        <div
+          className={`bg-white border rounded p-3.5 ${
+            hasScopeFilter ? "border-emerald-400 bg-emerald-50/30" : "border-slate-200"
+          }`}
+        >
           <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            <span>Capital em Estoque PEPS</span>
+            <span>
+              {hasScopeFilter
+                ? "Capital no Filtro (Loja/Vendedor)"
+                : "Capital em Estoque PEPS"}
+            </span>
             <Wallet className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="text-xl font-black font-mono text-emerald-800 mt-1">
-            {formatBRL(overview.kpis.totalInventoryValue)}
+            {formatBRL(scopedInventoryStats.inventoryValue)}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">
-            {overview.kpis.totalActiveBatches} lote(s) ativo(s) em{" "}
-            {overview.kpis.totalActiveMaterials} insumo(s)
+            {scopedInventoryStats.activeBatchesCount} lote(s) ativo(s) em{" "}
+            {scopedInventoryStats.materialsCount} insumo(s)
+            {hasScopeFilter
+              ? ` (Total: ${formatBRL(overview.kpis.totalInventoryValue)})`
+              : ""}
           </div>
         </div>
       </div>
 
       {/* Barra de Filtros Dinâmicos e Ações Rápidas */}
-      <div className="bg-white border border-slate-200 rounded p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-          <div className="relative flex-1 max-w-xs">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
-            <input
-              type="text"
-              placeholder="Buscar insumo, subcategoria, código ou lote..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-8 pr-2.5 py-1.5 border border-slate-300 rounded text-xs focus:outline-none focus:border-sky-600"
-            />
+      <div className="bg-white border border-slate-200 rounded p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+            <div className="relative flex-1 min-w-[220px] max-w-xs">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+              <input
+                type="text"
+                placeholder="Buscar insumo, subcategoria, código ou lote..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="w-full pl-8 pr-2.5 py-1.5 border border-slate-300 rounded text-xs focus:outline-none focus:border-sky-600"
+              />
+            </div>
+
+            {/* Filtro por Loja */}
+            <div className="inline-flex items-center gap-1.5">
+              <Store className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+              <select
+                value={storeFilter}
+                onChange={(e) => setStoreFilter(e.target.value)}
+                aria-label="Filtrar lotes por Loja"
+                className={`px-2 py-1.5 border rounded text-xs font-semibold focus:outline-none focus:border-sky-600 ${
+                  storeFilter !== "all"
+                    ? "bg-sky-50 border-sky-400 text-sky-950"
+                    : "bg-white border-slate-300 text-slate-700"
+                }`}
+              >
+                <option value="all">Loja: Todas as Lojas</option>
+                <option value="general_only">Loja: Apenas Uso Geral</option>
+                {overview.stores.map((s) => (
+                  <option key={s.store_key} value={s.store_key}>
+                    {s.platform === "shopee" ? "Shopee" : "ML"} · {s.account_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Filtro por Vendedor */}
+            <div className="inline-flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <select
+                value={sellerFilter}
+                onChange={(e) => setSellerFilter(e.target.value)}
+                aria-label="Filtrar lotes por Vendedor"
+                className={`px-2 py-1.5 border rounded text-xs font-semibold focus:outline-none focus:border-emerald-600 ${
+                  sellerFilter !== "all"
+                    ? "bg-emerald-50 border-emerald-400 text-emerald-950"
+                    : "bg-white border-slate-300 text-slate-700"
+                }`}
+              >
+                <option value="all">Vendedor: Todos os Vendedores</option>
+                <option value="general_only">Vendedor: Apenas Uso Geral</option>
+                {(overview.sellers ?? []).map((sel) => (
+                  <option key={sel.id} value={sel.id}>
+                    {sel.name}
+                    {!sel.active ? " (Inativo)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {hasSpecificScopeFilter && (
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 bg-slate-50 border border-slate-200 px-2 py-1 rounded cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeGeneralFallback}
+                  onChange={(e) => setIncludeGeneralFallback(e.target.checked)}
+                  className="rounded border-slate-300 text-sky-600"
+                />
+                <span>Somar Uso Geral</span>
+              </label>
+            )}
+
+            {hasScopeFilter && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStoreFilter("all");
+                  setSellerFilter("all");
+                  setIncludeGeneralFallback(false);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700"
+              >
+                <FilterX className="w-3 h-3 text-rose-600" />
+                Limpar escopo
+              </button>
+            )}
           </div>
 
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingMaterial(null);
+                setMaterialModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5 text-sky-600" />
+              Novo Insumo
+            </button>
+
+            <button
+              type="button"
+              disabled={overview.materials.length === 0}
+              onClick={() => {
+                setPurchasePreselected(null);
+                setPurchaseModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-2xs transition-colors"
+            >
+              <PackagePlus className="w-3.5 h-3.5" />
+              + Nova Compra / Novo Lote
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
           <div className="flex flex-wrap items-center gap-1 text-[11px]">
             {[
               { id: "all" as const, label: "Todos" },
@@ -348,7 +562,7 @@ export function InsumosLotsTab({
             ))}
           </div>
 
-          <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer ml-1 select-none">
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer select-none">
             <input
               type="checkbox"
               checked={showExhaustedBatches}
@@ -357,33 +571,6 @@ export function InsumosLotsTab({
             />
             <span>Mostrar esgotados</span>
           </label>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setEditingMaterial(null);
-              setMaterialModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5 text-sky-600" />
-            Novo Insumo
-          </button>
-
-          <button
-            type="button"
-            disabled={overview.materials.length === 0}
-            onClick={() => {
-              setPurchasePreselected(null);
-              setPurchaseModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-2xs transition-colors"
-          >
-            <PackagePlus className="w-3.5 h-3.5" />
-            + Nova Compra / Novo Lote
-          </button>
         </div>
       </div>
 
@@ -419,11 +606,30 @@ export function InsumosLotsTab({
             const isBelowMin =
               mat.estoque_minimo_alerta > 0 &&
               mat.saldo_total_atual <= mat.estoque_minimo_alerta;
-            const visibleBatches = (mat.batches ?? []).filter((b) =>
-              showExhaustedBatches ? b.status !== "arquivado" : b.status === "ativo"
+            const rawVisibleBatches = (mat.batches ?? []).filter(
+              (b) =>
+                (showExhaustedBatches ? b.status !== "arquivado" : b.status === "ativo") &&
+                (!hasScopeFilter ||
+                  doesBatchMatchUiFilter(b, {
+                    storeFilter,
+                    sellerFilter,
+                    includeGeneralFallback,
+                  }))
             );
-            const activeBatchesQueue = (mat.batches ?? []).filter(
+            const visibleBatches = hasSpecificScopeFilter
+              ? sortEligibleBatchesFifo(rawVisibleBatches)
+              : rawVisibleBatches;
+
+            const activeFilteredBatches = visibleBatches.filter(
               (b) => b.status === "ativo" && b.quantidade_atual > 0
+            );
+            const activeBatchesQueue = hasSpecificScopeFilter
+              ? sortEligibleBatchesFifo(activeFilteredBatches)
+              : activeFilteredBatches;
+
+            const filteredMaterialBalance = activeFilteredBatches.reduce(
+              (acc, b) => acc + Number(b.quantidade_atual || 0),
+              0
             );
 
             return (
@@ -474,6 +680,19 @@ export function InsumosLotsTab({
                     </div>
 
                     <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-3 font-mono tabular-nums">
+                      {hasScopeFilter && (
+                        <>
+                          <span>
+                            Saldo no Filtro:{" "}
+                            <strong className="text-emerald-800">
+                              {formatBaseQuantity(filteredMaterialBalance, mat.unidade_base, {
+                                larguraCm: mat.largura_padrao_cm,
+                              })}
+                            </strong>
+                          </span>
+                          <span>•</span>
+                        </>
+                      )}
                       <span>
                         Saldo Total:{" "}
                         <strong className="text-slate-900">
@@ -487,7 +706,8 @@ export function InsumosLotsTab({
                         Custo PEPS Vigente:{" "}
                         <strong className="text-emerald-700">
                           {formatCommercialUnitCost(
-                            mat.custo_unitario_vigente,
+                            activeBatchesQueue[0]?.custo_unitario_calculado ??
+                              mat.custo_unitario_vigente,
                             mat.unidade_base
                           )}
                         </strong>
@@ -570,8 +790,8 @@ export function InsumosLotsTab({
                               : ""
                           }`}
                         >
-                          <div className="min-w-[230px] space-y-0.5">
-                            <div className="flex items-center gap-2">
+                          <div className="min-w-[260px] space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-mono font-bold text-slate-900">
                                 {batch.codigo_lote}
                               </span>
@@ -594,6 +814,12 @@ export function InsumosLotsTab({
                                   &lt; 15% Saldo
                                 </span>
                               )}
+                              <BatchScopeBadges
+                                targetStoreKeys={batch.target_store_keys}
+                                targetSellerIds={batch.target_seller_ids}
+                                stores={overview.stores}
+                                sellers={overview.sellers ?? []}
+                              />
                             </div>
 
                             <div className="text-[10px] text-slate-500">
@@ -695,6 +921,8 @@ export function InsumosLotsTab({
         open={materialModalOpen}
         editingMaterial={editingMaterial}
         suppliers={suppliers}
+        stores={overview.stores}
+        sellers={overview.sellers ?? []}
         onClose={() => setMaterialModalOpen(false)}
         onSaved={() => {
           onShowToast(
@@ -711,6 +939,14 @@ export function InsumosLotsTab({
         materials={overview.materials}
         preselectedMaterial={purchasePreselected}
         suppliers={suppliers}
+        stores={overview.stores}
+        sellers={overview.sellers ?? []}
+        defaultStoreKeys={
+          storeFilter !== "all" && storeFilter !== "general_only" ? [storeFilter] : []
+        }
+        defaultSellerIds={
+          sellerFilter !== "all" && sellerFilter !== "general_only" ? [sellerFilter] : []
+        }
         onClose={() => setPurchaseModalOpen(false)}
         onSaved={() => {
           onShowToast("Novo lote registrado na fila PEPS com sucesso!");
@@ -723,6 +959,8 @@ export function InsumosLotsTab({
         batch={adjustTarget?.batch ?? null}
         material={adjustTarget?.material ?? null}
         suppliers={suppliers}
+        stores={overview.stores}
+        sellers={overview.sellers ?? []}
         onClose={() => setAdjustTarget(null)}
         onSaved={() => {
           onShowToast("Lote ajustado/atualizado com sucesso!");
@@ -732,6 +970,8 @@ export function InsumosLotsTab({
 
       <BatchTraceabilityDrawer
         batchId={traceBatchId}
+        stores={overview.stores}
+        sellers={overview.sellers ?? []}
         onClose={() => setTraceBatchId(null)}
       />
     </div>

@@ -20,6 +20,14 @@ export const rawMaterialCostBucketSchema = z.enum([
   "printing",
 ]);
 
+export const batchTargetStoreKeysSchema = z
+  .array(z.string().trim().min(1).max(120))
+  .max(50, "Selecione no máximo 50 lojas por lote.");
+
+export const batchTargetSellerIdsSchema = z
+  .array(z.string().uuid("Vendedor selecionado inválido."))
+  .max(50, "Selecione no máximo 50 vendedores por lote.");
+
 export const createRawMaterialSchema = z.object({
   codigo: z.string().trim().max(48).optional().nullable(),
   nome: z.string().trim().min(2, "Informe o nome do insumo.").max(180),
@@ -47,6 +55,8 @@ export const createRawMaterialSchema = z.object({
       quantidade_atual: z.number().min(0).optional(),
       largura_cm: z.number().positive().optional().nullable(),
       comprimento_m: z.number().positive().optional().nullable(),
+      target_store_keys: batchTargetStoreKeysSchema.optional().default([]),
+      target_seller_ids: batchTargetSellerIdsSchema.optional().default([]),
     })
     .optional()
     .nullable(),
@@ -71,6 +81,8 @@ export const createMaterialBatchSchema = z.object({
   quantidade_atual: z.number().min(0).optional(),
   largura_cm: z.number().positive().optional().nullable(),
   comprimento_m: z.number().positive().optional().nullable(),
+  target_store_keys: batchTargetStoreKeysSchema.optional().default([]),
+  target_seller_ids: batchTargetSellerIdsSchema.optional().default([]),
   notas: z.string().trim().max(1000).optional().nullable(),
 });
 
@@ -86,6 +98,8 @@ export const updateMaterialBatchSchema = z.object({
   quantidade_atual: z.number().min(0).optional(),
   largura_cm: z.number().positive().optional().nullable(),
   comprimento_m: z.number().positive().optional().nullable(),
+  target_store_keys: batchTargetStoreKeysSchema.optional(),
+  target_seller_ids: batchTargetSellerIdsSchema.optional(),
   status: z.enum(["ativo", "esgotado", "arquivado"]).optional(),
   notas: z.string().trim().max(1000).optional().nullable(),
 });

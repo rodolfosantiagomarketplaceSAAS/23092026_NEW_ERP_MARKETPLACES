@@ -20,7 +20,7 @@ import {
   createRawMaterialSchema,
   upsertProductRecipeSchema,
 } from "../../validators/insumos";
-import type { MaterialBatch, ProductRecipeItem, RawMaterial } from "@/types/insumos";
+import type { MaterialBatch, ProductRecipeItem, RawMaterial } from "../../../types/insumos";
 
 test("converte bobina de PPF 152cm x 15m para exatamente 22.800.000 mm² (22,80 m²) e metros lineares", () => {
   const areaMm2 = calculateCoilAreaMm2(152, 15);
@@ -115,6 +115,8 @@ test("seleciona estritamente o lote ativo mais antigo na fila PEPS (FIFO)", () =
       custo_unitario_calculado: 0.12,
       pedidos_atendidos_count: 0,
       custo_consumido_acumulado: 0,
+      target_store_keys: [],
+      target_seller_ids: [],
       status: "ativo",
       esgotado_em: null,
       legacy_ppf_lot_id: null,
@@ -140,6 +142,8 @@ test("seleciona estritamente o lote ativo mais antigo na fila PEPS (FIFO)", () =
       custo_unitario_calculado: 0.11,
       pedidos_atendidos_count: 9,
       custo_consumido_acumulado: 83.6,
+      target_store_keys: [],
+      target_seller_ids: [],
       status: "ativo",
       esgotado_em: null,
       legacy_ppf_lot_id: null,

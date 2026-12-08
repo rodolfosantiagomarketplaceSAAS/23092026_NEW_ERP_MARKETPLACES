@@ -83,7 +83,26 @@ export async function POST(request: NextRequest) {
           ? initial_batch.quantidade_atual
           : initial_batch.quantidade_inicial;
 
-      const { error: batchErr } = await admin.from("material_batches").insert({
+      const cleanStoreKeys = Array.from(
+        new Set((initial_batch.target_store_keys ?? []).map((s) => s.trim()).filter(Boolean))
+      );
+      const cleanSellerIds = Array.from(
+        new Set((initial_batch.target_seller_ids ?? []).map((s) => s.trim()).filter(Boolean))
+      );
+
+      if (cleanSellerIds.length > 0) {
+        const { data: validSellers, error: selErr } = await applyTenantFilter(
+          admin.from("sellers").select("id").in("id", cleanSellerIds),
+          ctx
+        );
+        if (selErr || (validSellers?.length ?? 0) !== cleanSellerIds.length) {
+          throw new Error(
+            "Insumo criado, mas um ou mais vendedores selecionados para o lote inicial são inválidos."
+          );
+        }
+      }
+
+      const baseBatchInsert: Record<string, unknown> = {
         organization_id: ctx.organizationId,
         user_id: ctx.userId,
         raw_material_id: createdMaterial.id,
@@ -98,11 +117,26 @@ export async function POST(request: NextRequest) {
         largura_cm: initial_batch.largura_cm ?? null,
         comprimento_m: initial_batch.comprimento_m ?? null,
         status: qtyAtual > 0 ? "ativo" : "esgotado",
+      };
+
+      let batchRes = await admin.from("material_batches").insert({
+        ...baseBatchInsert,
+        target_store_keys: cleanStoreKeys,
+        target_seller_ids: cleanSellerIds,
       });
 
-      if (batchErr) {
+      if (batchRes.error && isMissingColumnError(batchRes.error)) {
+        if (cleanStoreKeys.length > 0 || cleanSellerIds.length > 0) {
+          throw new Error(
+            "Insumo criado, mas para direcionar o lote por Loja/Vendedor execute a migration 20261207150000 no SQL Editor do Supabase."
+          );
+        }
+        batchRes = await admin.from("material_batches").insert(baseBatchInsert);
+      }
+
+      if (batchRes.error) {
         throw new Error(
-          `Insumo criado, mas falhou ao registrar lote inicial: ${batchErr.message}`
+          `Insumo criado, mas falhou ao registrar lote inicial: ${batchRes.error.message}`
         );
       }
     }

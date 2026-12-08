@@ -14,6 +14,7 @@ import {
 import type { ErpSupplier } from "@/types/erp-products";
 import type {
   InsumosOverviewResponse,
+  InsumosSellerOption,
   InsumosStoreOption,
   InsumosSupplierOption,
   ListingBomCandidate,
@@ -60,6 +61,7 @@ export async function GET() {
       batchesRes,
       recipesRes,
       suppliersRes,
+      sellersRes,
       legacyPpfRes,
       mlVariationsRes,
       mlOptionsRes,
@@ -93,6 +95,13 @@ export async function GET() {
           .from("erp_suppliers")
           .select("*")
           .order("trade_name", { ascending: true }),
+        ctx
+      ),
+      applyTenantFilter(
+        admin
+          .from("sellers")
+          .select("id, name, color_hex, active")
+          .order("name", { ascending: true }),
         ctx
       ),
       applyTenantFilter(
@@ -151,6 +160,15 @@ export async function GET() {
       account_name: acc.account_name,
     }));
 
+    const sellers: InsumosSellerOption[] = !sellersRes.error
+      ? ((sellersRes.data ?? []) as Array<Record<string, unknown>>).map((s) => ({
+          id: String(s.id),
+          name: String(s.name),
+          color_hex: String(s.color_hex || "#0284C7"),
+          active: Boolean(s.active),
+        }))
+      : [];
+
     const accountNameByStoreKey = new Map<string, string>();
     for (const acc of integrations) {
       accountNameByStoreKey.set(acc.store_key, acc.account_name);
@@ -164,12 +182,14 @@ export async function GET() {
       const emptyPayload: InsumosOverviewResponse = {
         success: true,
         schemaReady: false,
+        batchTargetingSchemaReady: false,
         legacyPpfCount: legacyPpfRes.count ?? 0,
         materials: [],
         batches: [],
         recipes: [],
         listings: [],
         stores,
+        sellers,
         suppliers: [],
         fullSuppliers: [],
         alerts: {
@@ -192,7 +212,11 @@ export async function GET() {
     if (batchesRes.error) throw new Error(batchesRes.error.message);
     if (recipesRes.error) throw new Error(recipesRes.error.message);
 
-    const rawBatches = ((batchesRes.data ?? []) as Array<Record<string, unknown>>).map(
+    const batchRows = (batchesRes.data ?? []) as Array<Record<string, unknown>>;
+    const batchTargetingSchemaReady =
+      batchRows.length > 0 ? "target_store_keys" in batchRows[0] : true;
+
+    const rawBatches = batchRows.map(
       (b): MaterialBatch => ({
         id: String(b.id),
         organization_id: (b.organization_id as string | null) ?? null,
@@ -215,6 +239,12 @@ export async function GET() {
         custo_unitario_calculado: Number(b.custo_unitario_calculado || 0),
         pedidos_atendidos_count: Number(b.pedidos_atendidos_count || 0),
         custo_consumido_acumulado: Number(b.custo_consumido_acumulado || 0),
+        target_store_keys: Array.isArray(b.target_store_keys)
+          ? b.target_store_keys.map(String).filter(Boolean)
+          : [],
+        target_seller_ids: Array.isArray(b.target_seller_ids)
+          ? b.target_seller_ids.map(String).filter(Boolean)
+          : [],
         status: (b.status as MaterialBatch["status"]) || "ativo",
         esgotado_em: (b.esgotado_em as string | null) ?? null,
         legacy_ppf_lot_id: (b.legacy_ppf_lot_id as string | null) ?? null,
@@ -553,12 +583,14 @@ export async function GET() {
     const responsePayload: InsumosOverviewResponse = {
       success: true,
       schemaReady: true,
+      batchTargetingSchemaReady,
       legacyPpfCount: Math.max(0, rawLegacyCount - legacyAlreadyImported),
       materials,
       batches: rawBatches,
       recipes,
       listings,
       stores,
+      sellers,
       suppliers,
       fullSuppliers,
       alerts: {
