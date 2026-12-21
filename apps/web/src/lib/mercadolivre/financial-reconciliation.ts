@@ -40,6 +40,7 @@ export interface RawPaymentDetail {
   status?: string;
   status_detail?: string;
   transaction_amount?: number;
+  transaction_amount_refunded?: number;
   shipping_amount?: number;
   shipping_cost?: number;
   coupon_amount?: number;
@@ -48,12 +49,72 @@ export interface RawPaymentDetail {
   net_received_amount?: number;
   money_release_date?: string | null;
   money_release_status?: string | null;
+  order?: { id?: number | string; type?: string } | null;
+  order_id?: number | string | null;
+  external_reference?: string | null;
+  refunds?: Array<{
+    id?: number | string;
+    amount?: number;
+    status?: string;
+  }>;
   transaction_details?: {
     net_received_amount?: number;
     total_paid_amount?: number;
   };
   fee_details?: RawFeeDetail[];
   charges_details?: RawChargeDetail[];
+}
+
+export interface RawPaymentSummaryLike {
+  id?: number | string;
+  status?: string;
+  status_detail?: string;
+  transaction_amount?: number;
+  transaction_amount_refunded?: number;
+}
+
+export interface RawMlClaimSummary {
+  id?: number | string;
+  resource?: string;
+  resource_id?: number | string;
+  type?: string;
+  stage?: string;
+  status?: string;
+  reason_id?: string;
+  fulfilled?: boolean;
+  resolution?: {
+    reason?: string;
+    closed_by?: string;
+    benefitted?: string[];
+  } | null;
+  related_entities?: Array<
+    | string
+    | {
+        entity?: string;
+        type?: string;
+        id?: number | string;
+      }
+  >;
+}
+
+export interface RawMlClaimReturnDetail {
+  id?: number | string;
+  status?: string;
+  status_money?: string;
+  money_status?: string;
+  subtype?: string;
+  refund_at?: string;
+  shipments?: Array<{
+    shipment_id?: number | string;
+    status?: string;
+    substatus?: string | null;
+    destination?: { name?: string } | null;
+  }>;
+}
+
+export interface MlClaimEvaluationResult {
+  outcome: "returned" | "cancelled" | "none";
+  reason: string | null;
 }
 
 export interface ExtractedOrderDraft {
@@ -102,6 +163,363 @@ function isShippingChargeEntry(chName: string, chType: string): boolean {
     chName.startsWith("shp_") ||
     chName.includes("shipping")
   );
+}
+
+/**
+ * Identifica se um pagamento individual do Mercado Pago foi integralmente estornado/devolvido
+ * (`status: "refunded" | "charged_back"`, `status_detail: "bpp_refunded" | "refunded"` ou `transaction_amount_refunded >= transaction_amount`).
+ */
+export function isPaymentFullyRefunded(
+  payment?: RawPaymentDetail | RawPaymentSummaryLike | null
+): boolean {
+  if (!payment) return false;
+  const st = (payment.status || "").trim().toLowerCase();
+  const detail = (payment.status_detail || "").trim().toLowerCase();
+
+  if (st === "refunded" || st === "charged_back") {
+    return true;
+  }
+  if (detail === "bpp_refunded" || detail === "refunded" || detail === "charged_back") {
+    return true;
+  }
+
+  const txAmount = Number(payment.transaction_amount || 0);
+  const explicitRefunded = Number(payment.transaction_amount_refunded || 0);
+  let refundsArraySum = 0;
+  if ("refunds" in payment && Array.isArray(payment.refunds)) {
+    for (const r of payment.refunds) {
+      const rs = (r?.status || "approved").trim().toLowerCase();
+      if (rs === "approved" || rs === "authorized" || rs === "") {
+        refundsArraySum += Number(r?.amount || 0);
+      }
+    }
+  }
+  const totalRefunded = round2(Math.max(explicitRefunded, refundsArraySum));
+  if (txAmount > 0 && totalRefunded >= round2(txAmount - 0.05)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Verifica se o pedido possui estorno financeiro confirmado no Mercado Pago / Mercado Livre,
+ * ignorando tentativas anteriores de checkout recusadas (`rejected` / `cancelled`) que antes
+ * quebravam `payments.every(...)` quando o comprador errava o cartão na 1ª tentativa e pagava na 2ª.
+ */
+export function hasConfirmedPaymentRefund(
+  detailedPayments: RawPaymentDetail[],
+  summaryPayments?: RawPaymentSummaryLike[] | null
+): boolean {
+  const isActiveNonRefunded = (p: RawPaymentDetail | RawPaymentSummaryLike): boolean => {
+    if (isPaymentFullyRefunded(p)) return false;
+    const st = (p.status || "").trim().toLowerCase();
+    return (
+      st === "approved" ||
+      st === "accredited" ||
+      st === "in_mediation" ||
+      st === "pending" ||
+      st === "in_process" ||
+      st === "authorized"
+    );
+  };
+
+  if (detailedPayments.length > 0) {
+    const activeCount = detailedPayments.filter(isActiveNonRefunded).length;
+    const refundedCount = detailedPayments.filter((p) => isPaymentFullyRefunded(p)).length;
+    if (activeCount > 0) return false;
+    if (refundedCount > 0) return true;
+  }
+
+  const summaries = Array.isArray(summaryPayments) ? summaryPayments : [];
+  if (summaries.length > 0) {
+    const activeSummaryCount = summaries.filter(isActiveNonRefunded).length;
+    const refundedSummaryCount = summaries.filter((p) => isPaymentFullyRefunded(p)).length;
+    return activeSummaryCount === 0 && refundedSummaryCount > 0;
+  }
+
+  return false;
+}
+
+/**
+ * Avalia o estado de uma Reclamação / Devolução Pós-Venda (`GET /post-purchase/v1/claims/{id}`
+ * e `GET /post-purchase/v2/claims/{id}/returns`) segundo a Opção 2A (padrão Bling / Tiny):
+ * - Marca `returned` (ou `cancelled` se pré-envio) assim que houver estorno financeiro (`status_money: "refunded"`),
+ *   pacote de logística reversa entregue ao vendedor (`return.status === "delivered"`), ou encerramento a favor do comprador.
+ * - Mantém `outcome: "none"` enquanto estiver apenas em disputa aberta ou etiqueta de devolução gerada sem estorno,
+ *   preservando `reason` caso o estorno já conste diretamente no pagamento Mercado Pago.
+ */
+export function evaluateMlClaimReturnOutcome(params: {
+  claim?: RawMlClaimSummary | null;
+  claimReturn?: RawMlClaimReturnDetail | null;
+  reasonLabel?: string | null;
+  hadEnteredTransit: boolean;
+}): MlClaimEvaluationResult {
+  const { claim, claimReturn, reasonLabel, hadEnteredTransit } = params;
+  const cleanReason =
+    (reasonLabel || "").trim() ||
+    (claim?.resolution?.reason || "").trim() ||
+    (claim?.reason_id || "").trim() ||
+    null;
+
+  if (!claim && !claimReturn) {
+    return { outcome: "none", reason: cleanReason };
+  }
+
+  const returnStatus = (claimReturn?.status || "").trim().toLowerCase();
+  const moneyStatus = (
+    claimReturn?.status_money ||
+    claimReturn?.money_status ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+
+  const returnCancelledOrExpired =
+    returnStatus === "cancelled" || returnStatus === "expired";
+
+  const hasDeliveredReverseShipment =
+    !returnCancelledOrExpired &&
+    (returnStatus === "delivered" ||
+      (Array.isArray(claimReturn?.shipments) &&
+        claimReturn!.shipments.some((s) => {
+          const st = (s?.status || "").trim().toLowerCase();
+          const dest = (s?.destination?.name || "").trim().toLowerCase();
+          if (st !== "delivered") return false;
+          return !dest || dest === "seller_address" || dest === "warehouse";
+        })));
+
+  const claimStatus = (claim?.status || "").trim().toLowerCase();
+  const claimType = (claim?.type || "").trim().toLowerCase();
+  const benefitted = Array.isArray(claim?.resolution?.benefitted)
+    ? claim!.resolution!.benefitted.map((b) => String(b || "").trim().toLowerCase())
+    : [];
+  const buyerBenefitted =
+    benefitted.includes("complainant") || benefitted.includes("buyer");
+  const sellerOnlyBenefitted = benefitted.length > 0 && !buyerBenefitted;
+
+  const isReturnClosedForBuyer =
+    returnStatus === "closed" &&
+    !sellerOnlyBenefitted &&
+    moneyStatus !== "retained";
+
+  const isClaimClosedForBuyer = claimStatus === "closed" && buyerBenefitted;
+
+  const isConfirmed =
+    moneyStatus === "refunded" ||
+    hasDeliveredReverseShipment ||
+    isReturnClosedForBuyer ||
+    isClaimClosedForBuyer;
+
+  if (!isConfirmed) {
+    return { outcome: "none", reason: cleanReason };
+  }
+
+  const isReturnFlow =
+    hadEnteredTransit ||
+    Boolean(claimReturn) ||
+    claimType === "returns" ||
+    claimType === "return";
+
+  return {
+    outcome: isReturnFlow ? "returned" : "cancelled",
+    reason:
+      cleanReason ||
+      (isReturnFlow
+        ? "Devolução confirmada no Pós-Venda do Mercado Livre"
+        : "Cancelamento confirmado no Pós-Venda do Mercado Livre"),
+  };
+}
+
+/**
+ * Resolve o status canônico do pedido no ERP combinando Order + Pagamentos MP + Envio + Claims/Devoluções.
+ */
+export function resolveMlOrderStatus(params: {
+  orderStatus?: string | null;
+  orderTags?: string[] | null;
+  cancelDetail?: { code?: string | null; description?: string | null } | null;
+  detailedPayments: RawPaymentDetail[];
+  summaryPayments?: RawPaymentSummaryLike[] | null;
+  shipment?: { status?: string | null; substatus?: string | null } | null;
+  shippedAt?: string | null;
+  claimOutcome?: MlClaimEvaluationResult | null;
+}): { status: MlSaleOrderStatus; cancellationReason: string | null } {
+  const {
+    orderStatus,
+    orderTags,
+    cancelDetail,
+    detailedPayments,
+    summaryPayments,
+    shipment,
+    shippedAt,
+    claimOutcome,
+  } = params;
+
+  const hasRefundedPayment = hasConfirmedPaymentRefund(
+    detailedPayments,
+    summaryPayments
+  );
+
+  const shipStatus = (shipment?.status || "").trim().toLowerCase();
+  const shipSubstatus = (shipment?.substatus || "").trim().toLowerCase();
+  const tags = Array.isArray(orderTags)
+    ? orderTags.map((t) => String(t || "").trim().toLowerCase())
+    : [];
+
+  const isReturnedShipment =
+    shipSubstatus === "returned" ||
+    shipSubstatus === "returning_to_sender" ||
+    shipSubstatus === "returned_to_warehouse" ||
+    shipSubstatus === "stolen" ||
+    shipSubstatus === "lost" ||
+    shipStatus === "not_delivered";
+
+  const hadApiTransit =
+    shipStatus === "delivered" ||
+    shipStatus === "shipped" ||
+    shipStatus === "not_delivered" ||
+    tags.includes("delivered") ||
+    tags.includes("shipped") ||
+    tags.includes("not_delivered") ||
+    isReturnedShipment;
+
+  const claimReason = claimOutcome?.reason?.trim() || null;
+  const cancelDesc =
+    cancelDetail?.description?.trim() || cancelDetail?.code?.trim() || null;
+
+  if ((orderStatus || "").trim().toLowerCase() === "cancelled") {
+    if (
+      isReturnedShipment ||
+      claimOutcome?.outcome === "returned" ||
+      hadApiTransit
+    ) {
+      return {
+        status: "returned",
+        cancellationReason:
+          claimReason ||
+          cancelDesc ||
+          "Pedido devolvido / reembolsado após envio no Mercado Livre",
+      };
+    }
+    return {
+      status: "cancelled",
+      cancellationReason:
+        claimReason || cancelDesc || "Venda cancelada no Mercado Livre",
+    };
+  }
+
+  if (
+    claimOutcome?.outcome === "returned" ||
+    isReturnedShipment ||
+    hasRefundedPayment
+  ) {
+    if (
+      claimOutcome?.outcome === "cancelled" &&
+      !hadApiTransit &&
+      !shippedAt &&
+      !isReturnedShipment
+    ) {
+      return {
+        status: "cancelled",
+        cancellationReason:
+          claimReason || cancelDesc || "Venda cancelada antes do envio no Mercado Livre",
+      };
+    }
+    return {
+      status: "returned",
+      cancellationReason:
+        claimReason || cancelDesc || "Devolução / estorno integral ao comprador",
+    };
+  }
+
+  if (claimOutcome?.outcome === "cancelled") {
+    return {
+      status: "cancelled",
+      cancellationReason:
+        claimReason || cancelDesc || "Venda cancelada no Pós-Venda do Mercado Livre",
+    };
+  }
+
+  if (shipStatus === "delivered" || tags.includes("delivered")) {
+    return { status: "delivered", cancellationReason: null };
+  }
+
+  if (shipStatus === "shipped" || Boolean(shippedAt)) {
+    return { status: "shipped", cancellationReason: null };
+  }
+
+  return { status: "paid", cancellationReason: null };
+}
+
+/**
+ * Calcula as janelas enxutas de `order.date_last_updated` (Opção 3A):
+ * 1) Garante sempre os últimos `recentLookbackDays` (padrão 15 dias até `nowMs`), capturando devoluções
+ *    de pedidos comprados há 30–60 dias (ex: Compra Garantida) mesmo ao sincronizar "Hoje" ou meses anteriores.
+ * 2) Cobre também o intervalo filtrado `[isoStart, isoEnd]` limitado aos últimos `maxRangeDays` (45 dias),
+ *    evitando re-paginar um ano inteiro em sincronizações históricas longas.
+ */
+export function computeLastUpdatedSyncWindows(params: {
+  isoStart: string;
+  isoEnd: string;
+  nowMs?: number;
+  recentLookbackDays?: number;
+  maxRangeDays?: number;
+}): Array<{ isoStart: string; isoEnd: string }> {
+  const {
+    isoStart,
+    isoEnd,
+    nowMs = Date.now(),
+    recentLookbackDays = 15,
+    maxRangeDays = 45,
+  } = params;
+
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const recentStartMs = nowMs - recentLookbackDays * DAY_MS;
+  const recentEndMs = nowMs;
+
+  const reqStartMs = Date.parse(isoStart);
+  const reqEndMs = Date.parse(isoEnd);
+
+  if (!Number.isFinite(reqStartMs) || !Number.isFinite(reqEndMs)) {
+    return [
+      {
+        isoStart: new Date(recentStartMs).toISOString(),
+        isoEnd: new Date(recentEndMs).toISOString(),
+      },
+    ];
+  }
+
+  const clampedReqEndMs = Math.min(Math.max(reqStartMs, reqEndMs), nowMs + DAY_MS);
+  const clampedReqStartMs = Math.max(
+    reqStartMs,
+    clampedReqEndMs - maxRangeDays * DAY_MS
+  );
+
+  // Se as duas janelas se sobrepõem ou encostam, funde em 1 único intervalo contínuo
+  if (
+    clampedReqEndMs >= recentStartMs - 60_000 &&
+    clampedReqStartMs <= recentEndMs + 60_000
+  ) {
+    const mergedStart = Math.min(clampedReqStartMs, recentStartMs);
+    const mergedEnd = Math.max(clampedReqEndMs, recentEndMs);
+    return [
+      {
+        isoStart: new Date(mergedStart).toISOString(),
+        isoEnd: new Date(mergedEnd).toISOString(),
+      },
+    ];
+  }
+
+  return [
+    {
+      isoStart: new Date(recentStartMs).toISOString(),
+      isoEnd: new Date(recentEndMs).toISOString(),
+    },
+    {
+      isoStart: new Date(clampedReqStartMs).toISOString(),
+      isoEnd: new Date(clampedReqEndMs).toISOString(),
+    },
+  ];
 }
 
 /**
@@ -177,15 +595,26 @@ export function reconcileOrderFinancials(params: {
     saleFeeCampaignRebate = 0,
   } = params;
 
-  const validPayments = payments.filter(
-    (p) =>
-      p.status === "approved" ||
-      p.status === "accredited" ||
-      p.status === "in_mediation" ||
-      p.status === "pending" ||
-      p.status === "in_process"
-  );
-  const activePayments = validPayments.length > 0 ? validPayments : payments;
+  const validPayments = payments.filter((p) => {
+    const st = (p.status || "").trim().toLowerCase();
+    return (
+      (st === "approved" ||
+        st === "accredited" ||
+        st === "in_mediation" ||
+        st === "pending" ||
+        st === "in_process") &&
+      !isPaymentFullyRefunded(p)
+    );
+  });
+  const refundedPayments = payments.filter((p) => isPaymentFullyRefunded(p));
+  const activePayments =
+    validPayments.length > 0
+      ? validPayments
+      : refundedPayments.length > 0
+      ? refundedPayments
+      : payments;
+  const allActivePaymentsRefunded =
+    activePayments.length > 0 && activePayments.every((p) => isPaymentFullyRefunded(p));
 
   let collectorCommissionFees = 0;
   let collectorShippingFees = 0;
@@ -194,11 +623,13 @@ export function reconcileOrderFinancials(params: {
   let hasNetInfo = false;
   let hasDetailedCharges = false;
   let hasShippingChargeInPayments = false;
+  let hasFeeRefundInCharges = false;
   let totalPaymentTransactionAmount = 0;
   let mpReleaseDate: string | null = null;
   let mpReleaseStatus: string | null = null;
 
   for (const p of activePayments) {
+    const paymentRefunded = isPaymentFullyRefunded(p);
     const txAmount = Number(p.transaction_amount || 0);
     const totalPaid = Number(p.transaction_details?.total_paid_amount || 0);
     totalPaymentTransactionAmount += txAmount;
@@ -207,7 +638,11 @@ export function reconcileOrderFinancials(params: {
       p.transaction_details?.net_received_amount ??
       (typeof p.net_received_amount === "number" ? p.net_received_amount : undefined);
 
-    if (typeof netVal === "number" && Number.isFinite(netVal)) {
+    if (paymentRefunded) {
+      // No Mercado Pago `/v1/payments/{id}`, `net_received_amount` permanece com o snapshot pré-estorno
+      // mesmo após `status = "refunded"`. Em pagamento integralmente devolvido, o líquido recebido é 0.
+      hasNetInfo = true;
+    } else if (typeof netVal === "number" && Number.isFinite(netVal)) {
       mpNetSum += netVal;
       hasNetInfo = true;
     }
@@ -229,14 +664,24 @@ export function reconcileOrderFinancials(params: {
       for (const ch of p.charges_details) {
         const orig = Number(ch.amounts?.original || 0);
         const refunded = Number(ch.amounts?.refunded || 0);
-        const netCharge = Math.max(0, round2(orig - refunded));
-        if (netCharge <= 0) continue;
-
         const fromAcc = (ch.accounts?.from || "").toLowerCase();
         const toAcc = (ch.accounts?.to || "").toLowerCase();
         const chType = (ch.type || "").toLowerCase();
         const chName = (ch.name || "").toLowerCase();
         const isShip = isShippingChargeEntry(chName, chType);
+
+        if (fromAcc === "collector") {
+          if (isShip && (orig > 0 || refunded > 0)) {
+            // Marca presença da linha de frete em `charges_details` mesmo quando `refunded === orig`
+            // (evitando que o estorno do frete pelo ML caia por engano no fallback de frete diferido CXDE).
+            hasShippingChargeInPayments = true;
+          } else if (!isShip && refunded > 0) {
+            hasFeeRefundInCharges = true;
+          }
+        }
+
+        const netCharge = Math.max(0, round2(orig - refunded));
+        if (netCharge <= 0) continue;
 
         if (fromAcc === "payer" && toAcc === "collector") {
           if (isShip) {
@@ -280,7 +725,7 @@ export function reconcileOrderFinancials(params: {
             Math.max(payerShippingPassThrough, embeddedBuyerShip)
         )
       );
-    } else if (Array.isArray(p.fee_details) && p.fee_details.length > 0) {
+    } else if (!paymentRefunded && Array.isArray(p.fee_details) && p.fee_details.length > 0) {
       for (const fee of p.fee_details) {
         if (fee.fee_payer && fee.fee_payer !== "collector") continue;
         const amount = Number(fee.amount || 0);
@@ -310,7 +755,7 @@ export function reconcileOrderFinancials(params: {
           collectorCommissionFees += amount;
         }
       }
-    } else {
+    } else if (!paymentRefunded) {
       collectorCommissionFees +=
         Number(p.marketplace_fee || 0) + Number(p.mercadopago_fee || 0);
       const legacyShip = Number(p.shipping_cost || 0);
@@ -348,10 +793,13 @@ export function reconcileOrderFinancials(params: {
     round2(scaledCollectorShipping - appliedBuyerShippingCredit)
   );
 
-  // Tarifa de comissão líquida do ML antes de eventual recomposição de subsídio `sale_fee`
-  let mlCommissionAmount = round2(
-    Math.max(orderItemsSaleFeeTotal, scaledCollectorCommission)
-  );
+  // Tarifa de comissão líquida do ML antes de eventual recomposição de subsídio `sale_fee`.
+  // Quando o ML estorna a tarifa em `charges_details` (`refunded > 0`) ou estorna o pagamento integral,
+  // `order.order_items[].sale_fee` permanece congelado com o valor original da venda; usamos o saldo real do MP.
+  let mlCommissionAmount =
+    allActivePaymentsRefunded || hasFeeRefundInCharges
+      ? scaledCollectorCommission
+      : round2(Math.max(orderItemsSaleFeeTotal, scaledCollectorCommission));
 
   let mlShippingCost = 0;
   let usedShipmentCostFallback = false;
@@ -363,6 +811,7 @@ export function reconcileOrderFinancials(params: {
       // Quando o comprador pagou parte do frete no `total_paid_amount` com `shipping_amount === 0`,
       // `shp_*` traz a etiqueta cheia (vendedor + comprador), mas `net_received_amount` já descontou só `cleanShipmentSellerCost`.
       if (
+        !allActivePaymentsRefunded &&
         appliedBuyerShippingCredit === 0 &&
         cleanShipmentSellerCost > 0 &&
         netOrderShipping > cleanShipmentSellerCost &&
@@ -378,8 +827,9 @@ export function reconcileOrderFinancials(params: {
           mlShippingCost = cleanShipmentSellerCost;
         }
       }
-    } else if (cleanShipmentSellerCost > 0) {
-      // Cobrança diferida de frete no faturamento logístico (`CXDE` / `d2c`), ausente de `charges_details` no MP
+    } else if (cleanShipmentSellerCost > 0 && !allActivePaymentsRefunded) {
+      // Cobrança diferida de frete no faturamento logístico (`CXDE` / `d2c`), ausente de `charges_details` no MP.
+      // Não aplica quando o pagamento foi integralmente devolvido (o ML cancela o encargo de envio na devolução).
       mlShippingCost = cleanShipmentSellerCost;
       usedShipmentCostFallback = true;
 
@@ -395,13 +845,15 @@ export function reconcileOrderFinancials(params: {
     }
   } else if (netOrderShipping > 0) {
     mlShippingCost = netOrderShipping;
-  } else if (cleanShipmentSellerCost > 0) {
+  } else if (cleanShipmentSellerCost > 0 && !allActivePaymentsRefunded) {
     mlShippingCost = cleanShipmentSellerCost;
     usedShipmentCostFallback = true;
   }
 
-  let mlPromoRebate = round2(scaledExplicitRebate);
-  let mpNetReleased = hasNetInfo
+  let mlPromoRebate = allActivePaymentsRefunded ? 0 : round2(scaledExplicitRebate);
+  let mpNetReleased = allActivePaymentsRefunded
+    ? 0
+    : hasNetInfo
     ? round2(
         Math.max(
           0,
@@ -413,7 +865,7 @@ export function reconcileOrderFinancials(params: {
     : round2(grossSaleAmount - mlCommissionAmount - mlShippingCost + mlPromoRebate);
 
   // Conciliação final exata: garante que (gross - commission - shipping + promo_rebate === mp_net_released)
-  if (hasNetInfo && mpNetReleased > 0) {
+  if (!allActivePaymentsRefunded && hasNetInfo && mpNetReleased > 0) {
     const baseWithoutRebate = round2(
       grossSaleAmount - mlCommissionAmount - mlShippingCost
     );
@@ -439,16 +891,20 @@ export function reconcileOrderFinancials(params: {
 
   // Campanha co-participada (`funding_mode: "sale_fee"`): recompõe comissão bruta (+R) e expõe estorno (+R),
   // preservando intacto o repasse líquido (`gross - (comm + R) - ship + (rebate + R) === mpNetReleased`).
-  const cleanSaleFeeRebate = round2(Math.max(0, saleFeeCampaignRebate));
-  const unrecordedSaleFeeRebate = round2(
-    Math.max(0, cleanSaleFeeRebate - mlPromoRebate)
-  );
-  if (unrecordedSaleFeeRebate > 0) {
-    mlCommissionAmount = round2(mlCommissionAmount + unrecordedSaleFeeRebate);
-    mlPromoRebate = round2(mlPromoRebate + unrecordedSaleFeeRebate);
+  if (!allActivePaymentsRefunded) {
+    const cleanSaleFeeRebate = round2(Math.max(0, saleFeeCampaignRebate));
+    const unrecordedSaleFeeRebate = round2(
+      Math.max(0, cleanSaleFeeRebate - mlPromoRebate)
+    );
+    if (unrecordedSaleFeeRebate > 0) {
+      mlCommissionAmount = round2(mlCommissionAmount + unrecordedSaleFeeRebate);
+      mlPromoRebate = round2(mlPromoRebate + unrecordedSaleFeeRebate);
+    }
   }
 
-  if (!mpReleaseStatus) {
+  if (allActivePaymentsRefunded) {
+    mpReleaseStatus = "cancelled";
+  } else if (!mpReleaseStatus) {
     if (mpReleaseDate) {
       mpReleaseStatus = Date.parse(mpReleaseDate) <= Date.now() ? "released" : "pending";
     } else {

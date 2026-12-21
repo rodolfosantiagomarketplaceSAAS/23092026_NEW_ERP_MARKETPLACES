@@ -15,10 +15,13 @@ import {
   applyPackShippingProration,
   extractSingleOrder,
   fetchItemThumbnailsMap,
+  fetchMlClaimDetailReadOnly,
   isLegacyManualNoonTimestamp,
   mlReadOnlyGet,
   type CachedShipmentFinancials,
   type ExtractedOrderDraft,
+  type RawMlClaimSummary,
+  type RawPaymentDetail,
   type RawShipmentDetail,
 } from "@/lib/mercadolivre/sales-sync";
 import { isMissingColumnError } from "@/lib/mercadolivre/tenant-scope";
@@ -27,6 +30,7 @@ import type { ErpListingLink } from "@/types/erp-products";
 import type { ProductCostTemplate } from "@/types/ml-sales";
 
 const ML_API_BASE = "https://api.mercadolibre.com";
+const MP_API_BASE = "https://api.mercadopago.com";
 const MAX_PACK_SIBLINGS = 8;
 
 function round2(value: number): number {
@@ -737,6 +741,36 @@ export async function syncMercadoLivreOrderByShipment(params: {
   }
 
   if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+    // Caso seja um envio de logística reversa (devolução pós-entrega), `order_id` pode não vir em `/shipments/{id}/items`;
+    // consulta `/post-purchase/v1/claims/search` pelo `shipmentId` para localizar a reclamação/pedido pai.
+    const claimSearchRes = await mlReadOnlyGet<{
+      data?: RawMlClaimSummary[];
+      results?: RawMlClaimSummary[];
+    }>(
+      `${ML_API_BASE}/post-purchase/v1/claims/search?players.user_id=${encodeURIComponent(
+        params.sellerId
+      )}&players.role=seller&sort=last_updated:desc&limit=30`,
+      ctx.account,
+      ctx.tokenRef
+    );
+    const claims = Array.isArray(claimSearchRes.data?.data)
+      ? claimSearchRes.data!.data!
+      : Array.isArray(claimSearchRes.data?.results)
+      ? claimSearchRes.data!.results!
+      : [];
+    const matchedClaim = claims.find((c) => {
+      if (String(c.resource_id || "") === String(params.shipmentId)) return true;
+      return (c.related_entities ?? []).some(
+        (e) => typeof e === "object" && String(e?.id || "") === String(params.shipmentId)
+      );
+    });
+    if (matchedClaim?.id != null) {
+      return syncMercadoLivreOrderByClaim({
+        sellerId: params.sellerId,
+        claimId: String(matchedClaim.id),
+      });
+    }
+
     return {
       synced: false,
       reason: "shipment_without_order",
@@ -748,6 +782,163 @@ export async function syncMercadoLivreOrderByShipment(params: {
   return syncMercadoLivreSingleOrderBySeller({
     sellerId: params.sellerId,
     orderId,
+  });
+}
+
+/**
+ * Sincroniza em tempo real devoluções, mediações e cancelamentos notificados pelos tópicos
+ * `claims` e `post_purchase`, resolvendo `order_id` (direto, via `pack_id` ou via `shipment_id`).
+ */
+export async function syncMercadoLivreOrderByClaim(params: {
+  sellerId: string;
+  claimId: string;
+}): Promise<WebhookSyncOutcome> {
+  const ctx = await resolveActiveMlSellerContext(params.sellerId);
+  if (!ctx) {
+    return {
+      synced: false,
+      reason: "seller_not_connected",
+      ordersUpserted: 0,
+      listingsUpdated: 0,
+    };
+  }
+
+  const claim = await fetchMlClaimDetailReadOnly(
+    params.claimId,
+    ctx.account,
+    ctx.tokenRef
+  );
+  if (!claim) {
+    return {
+      synced: false,
+      reason: "claim_not_found",
+      ordersUpserted: 0,
+      listingsUpdated: 0,
+    };
+  }
+
+  let orderId = 0;
+  let packId = 0;
+  let shipmentId = 0;
+
+  const resType = (claim.resource || "").trim().toLowerCase();
+  const resNum = Number(claim.resource_id ?? 0);
+  if (Number.isSafeInteger(resNum) && resNum > 0) {
+    if (resType === "order") orderId = resNum;
+    else if (resType === "pack") packId = resNum;
+    else if (resType === "shipment") shipmentId = resNum;
+    else orderId = resNum;
+  }
+
+  if (Array.isArray(claim.related_entities)) {
+    for (const ent of claim.related_entities) {
+      if (!ent || typeof ent === "string") continue;
+      const kind = String(ent.entity || ent.type || "").trim().toLowerCase();
+      const eid = Number(ent.id ?? 0);
+      if (!Number.isSafeInteger(eid) || eid <= 0) continue;
+      if (kind === "order" && orderId <= 0) orderId = eid;
+      else if (kind === "pack" && packId <= 0) packId = eid;
+      else if (kind === "shipment" && shipmentId <= 0) shipmentId = eid;
+    }
+  }
+
+  if (orderId <= 0 && packId > 0) {
+    const admin = createSupabaseAdminClient();
+    const { data: localByPack } = await admin
+      .from("ml_sales_orders")
+      .select("ml_order_id")
+      .eq("ml_pack_id", packId)
+      .eq("ml_seller_id", params.sellerId)
+      .limit(1)
+      .maybeSingle();
+
+    if (localByPack?.ml_order_id) {
+      orderId = Number(localByPack.ml_order_id);
+    } else {
+      const packRes = await mlReadOnlyGet<{ orders?: Array<{ id?: number }> }>(
+        `${ML_API_BASE}/packs/${packId}`,
+        ctx.account,
+        ctx.tokenRef
+      );
+      const firstPackOrder = Number(packRes.data?.orders?.[0]?.id ?? 0);
+      if (Number.isSafeInteger(firstPackOrder) && firstPackOrder > 0) {
+        orderId = firstPackOrder;
+      }
+    }
+  }
+
+  if (orderId > 0) {
+    return syncMercadoLivreSingleOrderBySeller({
+      sellerId: params.sellerId,
+      orderId,
+    });
+  }
+
+  if (shipmentId > 0) {
+    return syncMercadoLivreOrderByShipment({
+      sellerId: params.sellerId,
+      shipmentId,
+    });
+  }
+
+  return {
+    synced: false,
+    reason: "claim_without_order",
+    ordersUpserted: 0,
+    listingsUpdated: 0,
+  };
+}
+
+/**
+ * Sincroniza estornos/devoluções financeiras notificados pelos tópicos `payments` / `collections`.
+ */
+export async function syncMercadoLivreOrderByPayment(params: {
+  sellerId: string;
+  paymentId: string;
+}): Promise<WebhookSyncOutcome> {
+  const ctx = await resolveActiveMlSellerContext(params.sellerId);
+  if (!ctx) {
+    return {
+      synced: false,
+      reason: "seller_not_connected",
+      ordersUpserted: 0,
+      listingsUpdated: 0,
+    };
+  }
+
+  const encoded = encodeURIComponent(params.paymentId);
+  const mpRes = await mlReadOnlyGet<RawPaymentDetail>(
+    `${MP_API_BASE}/v1/payments/${encoded}`,
+    ctx.account,
+    ctx.tokenRef
+  );
+  const payment =
+    mpRes.ok && mpRes.data
+      ? mpRes.data
+      : (
+          await mlReadOnlyGet<RawPaymentDetail>(
+            `${ML_API_BASE}/collections/${encoded}`,
+            ctx.account,
+            ctx.tokenRef
+          )
+        ).data;
+
+  const candidateOrderId = Number(
+    payment?.order?.id ?? payment?.order_id ?? payment?.external_reference ?? 0
+  );
+
+  if (!Number.isSafeInteger(candidateOrderId) || candidateOrderId <= 0) {
+    return {
+      synced: false,
+      reason: "payment_without_order",
+      ordersUpserted: 0,
+      listingsUpdated: 0,
+    };
+  }
+
+  return syncMercadoLivreSingleOrderBySeller({
+    sellerId: params.sellerId,
+    orderId: candidateOrderId,
   });
 }
 

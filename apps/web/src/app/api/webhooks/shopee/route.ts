@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { safeEqual } from "@/lib/security/crypto";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { resolveAccountShopeeConfig } from "@/lib/services/marketplaceIntegrations";
+import { syncShopeeOrderFromWebhook } from "@/lib/shopee/shopee-sync";
 import {
   dispatchTelegramTaskNonBlocking,
   handleShopeeWebhookTelegramAlert,
@@ -140,6 +141,16 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ code: 0, msg: "success" }, { status: 200 });
   }
 
+  let syncOutcome: { synced: boolean; ordersUpserted: number; reason?: string } | null = null;
+  try {
+    syncOutcome = await syncShopeeOrderFromWebhook(parsedBody);
+  } catch (err) {
+    console.error(
+      "[Webhook Shopee] Falha isolada ao sincronizar pedido:",
+      err instanceof Error ? err.message : err
+    );
+  }
+
   try {
     await dispatchTelegramTaskNonBlocking(() =>
       handleShopeeWebhookTelegramAlert(parsedBody)
@@ -148,5 +159,8 @@ export async function POST(request: NextRequest) {
     // Isolamento absoluto: jamais falha o retorno HTTP 200 para a Shopee
   }
 
-  return NextResponse.json({ code: 0, msg: "success" }, { status: 200 });
+  return NextResponse.json(
+    { code: 0, msg: "success", ...(syncOutcome ? { sync: syncOutcome } : {}) },
+    { status: 200 }
+  );
 }

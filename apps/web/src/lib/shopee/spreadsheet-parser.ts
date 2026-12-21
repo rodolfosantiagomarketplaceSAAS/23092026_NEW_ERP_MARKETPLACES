@@ -366,3 +366,96 @@ export function parseShopeeReportDate(raw?: string | null): string | null {
   }
   return null;
 }
+
+export function mapShopeeStatusToErp(
+  rawStatus?: string | null
+): "paid" | "shipped" | "delivered" | "cancelled" | "returned" {
+  const s = (rawStatus || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+
+  if (
+    s.includes("devol") ||
+    s.includes("reembols") ||
+    s.includes("return") ||
+    s.includes("refund")
+  ) {
+    return "returned";
+  }
+  if (s === "in_cancel") {
+    // Solicitação de cancelamento ainda pendente de decisão (Opção 2A)
+    return "paid";
+  }
+  if (s.includes("cancel") || s === "unpaid" || s.includes("nao_pago")) {
+    return "cancelled";
+  }
+  if (s.includes("concluid") || s.includes("entregue") || s === "completed") {
+    return "delivered";
+  }
+  if (
+    s.includes("enviado") ||
+    s.includes("transito") ||
+    s === "shipped" ||
+    s === "to_confirm_receive" ||
+    s === "processed"
+  ) {
+    return "shipped";
+  }
+  return "paid";
+}
+
+export function isConfirmedShopeeReturnStatus(rawReturnStatus?: string | null): boolean {
+  const r = (rawReturnStatus || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+
+  if (!r) return false;
+  if (
+    r.includes("rejeit") ||
+    r.includes("recus") ||
+    r.includes("cancel") ||
+    r.includes("reject") ||
+    r.includes("solicit") ||
+    r.includes("request") ||
+    r.includes("analis") ||
+    r.includes("judg") ||
+    r.includes("disput") ||
+    r === "processing"
+  ) {
+    return false;
+  }
+
+  return (
+    r === "accepted" ||
+    r === "refund_paid" ||
+    r === "completed" ||
+    r.includes("aprovad") ||
+    r.includes("reembolso concluid") ||
+    r.includes("devolucao concluid") ||
+    r.includes("reembolsad") ||
+    r.includes("devolvid")
+  );
+}
+
+/**
+ * Resolve o status canônico de um pedido Shopee combinando `status_do_pedido`,
+ * `status_da_devolucao_reembolso` (planilha ou API `/api/v2/returns`) e evidência de trânsito (Opção 2A).
+ */
+export function resolveShopeeOrderStatus(params: {
+  rawOrderStatus?: string | null;
+  rawReturnRefundStatus?: string | null;
+  hadEnteredTransit?: boolean;
+}): "paid" | "shipped" | "delivered" | "cancelled" | "returned" {
+  if (isConfirmedShopeeReturnStatus(params.rawReturnRefundStatus)) {
+    return "returned";
+  }
+  const base = mapShopeeStatusToErp(params.rawOrderStatus);
+  if (base === "cancelled" && params.hadEnteredTransit) {
+    return "returned";
+  }
+  return base;
+}

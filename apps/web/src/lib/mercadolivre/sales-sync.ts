@@ -26,15 +26,24 @@ import { loadErpWorkspaceData } from "@/lib/erp/erp-repository";
 import type { ErpListingLink } from "@/types/erp-products";
 import {
   applyPackShippingProration,
+  computeLastUpdatedSyncWindows,
+  evaluateMlClaimReturnOutcome,
   extractSaleFeeCampaignRebate,
+  hasConfirmedPaymentRefund,
+  isPaymentFullyRefunded,
   reconcileOrderFinancials,
+  resolveMlOrderStatus,
   type ExtractedOrderDraft,
+  type MlClaimEvaluationResult,
   type RawChargeDetail,
   type RawFeeDetail,
+  type RawMlClaimReturnDetail,
+  type RawMlClaimSummary,
   type RawOrderDiscountDetail,
   type RawOrderDiscountItem,
   type RawOrderDiscountsResponse,
   type RawPaymentDetail,
+  type RawPaymentSummaryLike,
 } from "./financial-reconciliation";
 
 import {
@@ -56,21 +65,30 @@ import {
 export {
   applyPackShippingProration,
   clampSyncDateRangeToToday,
+  computeLastUpdatedSyncWindows,
+  evaluateMlClaimReturnOutcome,
   extractSaleFeeCampaignRebate,
   extractShipmentDatesAndLogistics,
+  hasConfirmedPaymentRefund,
   isLegacyManualNoonTimestamp,
+  isPaymentFullyRefunded,
   normalizeManualShippedAtInput,
   normalizeSyncIsoRange,
   reconcileOrderFinancials,
+  resolveMlOrderStatus,
   SHIPPING_LOOKBACK_DAYS,
   splitIsoRangeIntoMonthlyWindows,
   type ExtractedOrderDraft,
+  type MlClaimEvaluationResult,
   type RawChargeDetail,
   type RawFeeDetail,
+  type RawMlClaimReturnDetail,
+  type RawMlClaimSummary,
   type RawOrderDiscountDetail,
   type RawOrderDiscountItem,
   type RawOrderDiscountsResponse,
   type RawPaymentDetail,
+  type RawPaymentSummaryLike,
   type RawShipmentDetail,
   type RawShipmentHistoryEntry,
   type RawShipmentStatusHistory,
@@ -242,7 +260,9 @@ interface RawMlOrderItem {
 interface RawMlPaymentSummary {
   id: number | string;
   status?: string;
+  status_detail?: string;
   transaction_amount?: number;
+  transaction_amount_refunded?: number;
   shipping_cost?: number;
   total_paid_amount?: number;
 }
@@ -309,58 +329,152 @@ export interface CachedShipmentFinancials {
   logisticType?: string | null;
 }
 
-function resolveOrderStatus(
-  order: RawMlOrderDetail,
-  payments: RawPaymentDetail[],
-  shipment: RawShipmentDetail | null,
-  shippedAt?: string | null
-): { status: MlSaleOrderStatus; cancellationReason: string | null } {
-  const hasRefundedPayment =
-    payments.length > 0 &&
-    payments.every((p) => p.status === "refunded" || p.status === "charged_back");
+const claimReasonLabelCache = new Map<string, string>();
 
-  const isReturnedShipment =
-    shipment?.substatus === "returned" ||
-    shipment?.substatus === "returning_to_sender" ||
-    shipment?.status === "not_delivered";
+export async function fetchMlClaimDetailReadOnly(
+  claimId: string | number,
+  account: MarketplaceAccountInfo,
+  tokenRef: { current: string }
+): Promise<RawMlClaimSummary | null> {
+  const encoded = encodeURIComponent(String(claimId).trim());
+  const candidates = [
+    `${ML_API_BASE}/post-purchase/v1/claims/${encoded}`,
+    `${MP_API_BASE}/post-purchase/v1/claims/${encoded}`,
+    `${ML_API_BASE}/v1/claims/${encoded}`,
+  ];
 
-  const tags = Array.isArray(order.tags) ? order.tags : [];
-
-  if (order.status === "cancelled") {
-    if (isReturnedShipment || (hasRefundedPayment && shipment?.status === "delivered")) {
-      return {
-        status: "returned",
-        cancellationReason:
-          order.cancel_detail?.description ||
-          "Pedido devolvido / reembolsado após envio no Mercado Livre",
-      };
+  for (const url of candidates) {
+    const res = await mlReadOnlyGet<RawMlClaimSummary>(url, account, tokenRef);
+    if (res.ok && res.data && (res.data.id != null || res.data.resource_id != null)) {
+      return res.data;
     }
-    return {
-      status: "cancelled",
-      cancellationReason:
-        order.cancel_detail?.description ||
-        order.cancel_detail?.code ||
-        "Venda cancelada no Mercado Livre",
-    };
+  }
+  return null;
+}
+
+async function fetchMlClaimReturnDetailReadOnly(
+  claimId: string | number,
+  account: MarketplaceAccountInfo,
+  tokenRef: { current: string }
+): Promise<RawMlClaimReturnDetail | null> {
+  const encoded = encodeURIComponent(String(claimId).trim());
+  const candidates = [
+    `${ML_API_BASE}/post-purchase/v2/claims/${encoded}/returns`,
+    `${MP_API_BASE}/post-purchase/v2/claims/${encoded}/returns`,
+    `${ML_API_BASE}/post-purchase/v1/claims/${encoded}/returns`,
+  ];
+
+  for (const url of candidates) {
+    const res = await mlReadOnlyGet<RawMlClaimReturnDetail>(url, account, tokenRef);
+    if (res.ok && res.data && (res.data.status || res.data.status_money || res.data.money_status)) {
+      return res.data;
+    }
+  }
+  return null;
+}
+
+async function fetchMlClaimReasonLabelReadOnly(
+  reasonId: string,
+  account: MarketplaceAccountInfo,
+  tokenRef: { current: string }
+): Promise<string | null> {
+  const clean = reasonId.trim().toUpperCase();
+  if (!clean) return null;
+  const cached = claimReasonLabelCache.get(clean);
+  if (cached) return cached;
+
+  const encoded = encodeURIComponent(clean);
+  const candidates = [
+    `${ML_API_BASE}/post-purchase/v1/claims/reasons/${encoded}`,
+    `${MP_API_BASE}/post-purchase/v1/claims/reasons/${encoded}`,
+  ];
+
+  for (const url of candidates) {
+    const res = await mlReadOnlyGet<{ detail?: string; name?: string }>(
+      url,
+      account,
+      tokenRef
+    );
+    const desc = (res.data?.detail || res.data?.name || "").trim();
+    if (res.ok && desc) {
+      const formatted = `${desc} (${clean})`;
+      claimReasonLabelCache.set(clean, formatted);
+      return formatted;
+    }
+  }
+  return clean;
+}
+
+function claimHasRelatedReturn(claim: RawMlClaimSummary): boolean {
+  const t = (claim.type || "").trim().toLowerCase();
+  if (t === "returns" || t === "return") return true;
+  if (!Array.isArray(claim.related_entities)) return false;
+  return claim.related_entities.some((ent) => {
+    if (typeof ent === "string") {
+      return ent.trim().toLowerCase().includes("return");
+    }
+    const kind = String(ent?.entity || ent?.type || "").trim().toLowerCase();
+    return kind.includes("return");
+  });
+}
+
+async function resolveOrderPostPurchaseClaims(params: {
+  order: RawMlOrderDetail;
+  hadEnteredTransit: boolean;
+  account: MarketplaceAccountInfo;
+  tokenRef: { current: string };
+}): Promise<MlClaimEvaluationResult | null> {
+  const { order, hadEnteredTransit, account, tokenRef } = params;
+  const mediations = Array.isArray(order.mediations) ? order.mediations : [];
+  if (mediations.length === 0) return null;
+
+  const claimIds = Array.from(
+    new Set(
+      mediations
+        .map((m) => (m?.id != null ? String(m.id).trim() : ""))
+        .filter((id) => /^\d+$/.test(id))
+    )
+  ).slice(0, 3);
+
+  if (claimIds.length === 0) return null;
+
+  let fallbackEvaluation: MlClaimEvaluationResult | null = null;
+
+  for (const claimId of claimIds) {
+    const claim = await fetchMlClaimDetailReadOnly(claimId, account, tokenRef);
+    if (!claim) continue;
+
+    const shouldCheckReturns =
+      claimHasRelatedReturn(claim) ||
+      hadEnteredTransit ||
+      (claim.status || "").toLowerCase() === "opened" ||
+      (claim.status || "").toLowerCase() === "closed";
+
+    const [claimReturn, reasonLabel] = await Promise.all([
+      shouldCheckReturns
+        ? fetchMlClaimReturnDetailReadOnly(claimId, account, tokenRef)
+        : Promise.resolve(null),
+      claim.reason_id
+        ? fetchMlClaimReasonLabelReadOnly(String(claim.reason_id), account, tokenRef)
+        : Promise.resolve(null),
+    ]);
+
+    const evaluated = evaluateMlClaimReturnOutcome({
+      claim,
+      claimReturn,
+      reasonLabel,
+      hadEnteredTransit,
+    });
+
+    if (evaluated.outcome === "returned" || evaluated.outcome === "cancelled") {
+      return evaluated;
+    }
+    if (evaluated.reason && !fallbackEvaluation) {
+      fallbackEvaluation = evaluated;
+    }
   }
 
-  if (hasRefundedPayment || isReturnedShipment) {
-    return {
-      status: "returned",
-      cancellationReason:
-        order.cancel_detail?.description || "Devolução / estorno integral ao comprador",
-    };
-  }
-
-  if (shipment?.status === "delivered" || tags.includes("delivered")) {
-    return { status: "delivered", cancellationReason: null };
-  }
-
-  if (shipment?.status === "shipped" || Boolean(shippedAt)) {
-    return { status: "shipped", cancellationReason: null };
-  }
-
-  return { status: "paid", cancellationReason: null };
+  return fallbackEvaluation;
 }
 
 function detectDocumentInfo(
@@ -430,6 +544,188 @@ async function fetchOrderIdsInPeriod(
   }
 
   return Array.from(uniqueIds);
+}
+
+/**
+ * Opção 3A (Padrão Bling/Tiny): busca IDs de pedidos ATUALIZADOS (`order.date_last_updated`)
+ * na janela recente de 15 dias + período selecionado (até 45 dias), capturando imediatamente
+ * devoluções/estornos ocorridos hoje sobre vendas compradas há semanas (ex: Compra Garantida 30 dias).
+ */
+async function fetchUpdatedOrderIdsInWindows(
+  account: MarketplaceAccountInfo,
+  tokenRef: { current: string },
+  isoStart: string,
+  isoEnd: string,
+  maxOrders = 1000
+): Promise<number[]> {
+  const uniqueIds = new Set<number>();
+  const rawWindows = computeLastUpdatedSyncWindows({ isoStart, isoEnd });
+
+  for (const rawWin of rawWindows) {
+    const monthlyWindows = splitIsoRangeIntoMonthlyWindows(rawWin.isoStart, rawWin.isoEnd);
+    for (const win of monthlyWindows) {
+      let offset = 0;
+      while (uniqueIds.size < maxOrders && offset < 3000) {
+        const searchUrl = new URL(`${ML_API_BASE}/orders/search`);
+        searchUrl.searchParams.set("seller", account.seller_id);
+        searchUrl.searchParams.set("order.date_last_updated.from", win.isoStart);
+        searchUrl.searchParams.set("order.date_last_updated.to", win.isoEnd);
+        searchUrl.searchParams.set("sort", "date_desc");
+        searchUrl.searchParams.set("limit", String(PAGE_LIMIT));
+        searchUrl.searchParams.set("offset", String(offset));
+
+        const res = await mlReadOnlyGet<{
+          results?: RawMlOrderSummary[];
+          paging?: { total?: number; limit?: number; offset?: number };
+        }>(searchUrl.toString(), account, tokenRef);
+
+        if (!res.ok || !res.data) break;
+
+        const results = Array.isArray(res.data.results) ? res.data.results : [];
+        if (results.length === 0) break;
+
+        for (const item of results) {
+          if (item && typeof item.id === "number") {
+            uniqueIds.add(item.id);
+          }
+        }
+
+        const total = res.data.paging?.total ?? results.length;
+        offset += PAGE_LIMIT;
+        if (offset >= total || results.length < PAGE_LIMIT) break;
+      }
+      if (uniqueIds.size >= maxOrders) break;
+    }
+    if (uniqueIds.size >= maxOrders) break;
+  }
+
+  return Array.from(uniqueIds);
+}
+
+/**
+ * Varredura complementar ultra-leve (`1 GET` por loja) nas últimas 50 reclamações/devoluções
+ * do vendedor (`GET /post-purchase/v1/claims/search`). Caso algum pedido de 30–60 dias atrás tenha
+ * sofrido devolução no Pós-Venda sem atualizar `order.date_last_updated`, resolve seu `ml_order_id`
+ * local (ignorando pedidos que já constam como `returned` ou `cancelled` no Supabase).
+ */
+async function fetchRecentClaimAffectedOrderIds(params: {
+  scope: IntegrationScope;
+  account: MarketplaceAccountInfo;
+  tokenRef: { current: string };
+}): Promise<number[]> {
+  const { scope, account, tokenRef } = params;
+  const sellerId = encodeURIComponent(account.seller_id);
+  const candidateUrls = [
+    `${ML_API_BASE}/post-purchase/v1/claims/search?players.user_id=${sellerId}&players.role=seller&sort=last_updated:desc&limit=50`,
+    `${MP_API_BASE}/post-purchase/v1/claims/search?players.user_id=${sellerId}&players.role=seller&sort=last_updated:desc&limit=50`,
+    `${ML_API_BASE}/post-purchase/v1/claims/search?player_user_id=${sellerId}&player_role=respondent&sort=last_updated:desc&limit=50`,
+  ];
+
+  let claimRows: RawMlClaimSummary[] = [];
+  for (const url of candidateUrls) {
+    const res = await mlReadOnlyGet<{
+      data?: RawMlClaimSummary[];
+      results?: RawMlClaimSummary[];
+    }>(url, account, tokenRef);
+    const list = Array.isArray(res.data?.data)
+      ? res.data!.data!
+      : Array.isArray(res.data?.results)
+      ? res.data!.results!
+      : [];
+    if (res.ok && list.length > 0) {
+      claimRows = list;
+      break;
+    }
+    if (res.ok && (Array.isArray(res.data?.data) || Array.isArray(res.data?.results))) {
+      break;
+    }
+  }
+
+  if (claimRows.length === 0) return [];
+
+  const directOrderCandidates = new Set<number>();
+  const packCandidates = new Set<number>();
+  const shipmentCandidates = new Set<number>();
+
+  for (const cl of claimRows) {
+    const resType = (cl.resource || "").trim().toLowerCase();
+    const resId = Number(cl.resource_id);
+    if (Number.isSafeInteger(resId) && resId > 0) {
+      if (resType === "order") directOrderCandidates.add(resId);
+      else if (resType === "pack") packCandidates.add(resId);
+      else if (resType === "shipment") shipmentCandidates.add(resId);
+      else directOrderCandidates.add(resId);
+    }
+
+    if (Array.isArray(cl.related_entities)) {
+      for (const ent of cl.related_entities) {
+        if (!ent || typeof ent === "string") continue;
+        const kind = String(ent.entity || ent.type || "").trim().toLowerCase();
+        const eid = Number(ent.id);
+        if (!Number.isSafeInteger(eid) || eid <= 0) continue;
+        if (kind === "order") directOrderCandidates.add(eid);
+        else if (kind === "pack") packCandidates.add(eid);
+        else if (kind === "shipment") shipmentCandidates.add(eid);
+      }
+    }
+  }
+
+  const admin = createSupabaseAdminClient();
+  const applyTenant = <T extends { eq: Function; is: Function }>(q: T): T =>
+    scope.organizationId
+      ? q.eq("organization_id", scope.organizationId)
+      : q.is("organization_id", null).eq("user_id", scope.userId);
+
+  const ordersToRecheck = new Set<number>();
+
+  const [byOrderRes, byPackRes, byShipRes] = await Promise.all([
+    directOrderCandidates.size > 0
+      ? applyTenant(
+          admin
+            .from("ml_sales_orders")
+            .select("ml_order_id, status")
+            .eq("ml_seller_id", account.seller_id)
+            .in("ml_order_id", Array.from(directOrderCandidates))
+        )
+      : Promise.resolve({ data: [] }),
+    packCandidates.size > 0
+      ? applyTenant(
+          admin
+            .from("ml_sales_orders")
+            .select("ml_order_id, status")
+            .eq("ml_seller_id", account.seller_id)
+            .in("ml_pack_id", Array.from(packCandidates))
+        )
+      : Promise.resolve({ data: [] }),
+    shipmentCandidates.size > 0
+      ? applyTenant(
+          admin
+            .from("ml_sales_orders")
+            .select("ml_order_id, status")
+            .eq("ml_seller_id", account.seller_id)
+            .in("ml_shipment_id", Array.from(shipmentCandidates))
+        )
+      : Promise.resolve({ data: [] }),
+  ]);
+
+  for (const row of [
+    ...((byOrderRes.data ?? []) as Array<{ ml_order_id?: number; status?: string }>),
+    ...((byPackRes.data ?? []) as Array<{ ml_order_id?: number; status?: string }>),
+    ...((byShipRes.data ?? []) as Array<{ ml_order_id?: number; status?: string }>),
+  ]) {
+    const id = Number(row.ml_order_id);
+    const st = String(row.status || "");
+    if (
+      Number.isSafeInteger(id) &&
+      id > 0 &&
+      st !== "returned" &&
+      st !== "cancelled"
+    ) {
+      ordersToRecheck.add(id);
+    }
+  }
+
+  return Array.from(ordersToRecheck);
 }
 
 /**
@@ -1065,12 +1361,26 @@ export async function extractSingleOrder(
     }
   }
 
-  const { status, cancellationReason } = resolveOrderStatus(
+  const hadEnteredTransitForClaims =
+    hasShipmentEnteredTransit(shipmentDetail, order) || Boolean(shippedAt);
+
+  const claimOutcome = await resolveOrderPostPurchaseClaims({
     order,
-    paymentDetails,
-    shipmentDetail,
-    shippedAt
-  );
+    hadEnteredTransit: hadEnteredTransitForClaims,
+    account,
+    tokenRef,
+  });
+
+  const { status, cancellationReason } = resolveMlOrderStatus({
+    orderStatus: order.status,
+    orderTags,
+    cancelDetail: order.cancel_detail,
+    detailedPayments: paymentDetails,
+    summaryPayments: rawPaymentSummaries,
+    shipment: shipmentDetail,
+    shippedAt,
+    claimOutcome,
+  });
 
   const financials = reconcileOrderFinancials({
     grossSaleAmount,
@@ -1080,6 +1390,9 @@ export async function extractSingleOrder(
     shipmentBuyerCreditToSeller: shipmentBuyerCredit,
     saleFeeCampaignRebate,
   });
+
+  const isLossWithoutDetailedPayments =
+    (status === "cancelled" || status === "returned") && paymentDetails.length === 0;
 
   return {
     ml_order_id: order.id,
@@ -1104,10 +1417,10 @@ export async function extractSingleOrder(
     buyer_document: docInfo.document,
     is_business_buyer: docInfo.isBusiness,
     gross_sale_amount: grossSaleAmount,
-    ml_commission_pct: financials.mlCommissionPct,
-    ml_commission_amount: financials.mlCommissionAmount,
-    ml_shipping_cost: financials.mlShippingCost,
-    ml_promo_rebate: financials.mlPromoRebate,
+    ml_commission_pct: isLossWithoutDetailedPayments ? 0 : financials.mlCommissionPct,
+    ml_commission_amount: isLossWithoutDetailedPayments ? 0 : financials.mlCommissionAmount,
+    ml_shipping_cost: isLossWithoutDetailedPayments ? 0 : financials.mlShippingCost,
+    ml_promo_rebate: isLossWithoutDetailedPayments ? 0 : financials.mlPromoRebate,
     mp_net_released:
       status === "cancelled" || status === "returned" ? 0 : financials.mpNetReleased,
     mp_release_date: financials.mpReleaseDate,
@@ -1222,8 +1535,19 @@ export async function syncMercadoLivreSales(params: {
       }
 
       const tokenRef = { current: initialToken };
-      const [periodOrderIds, followUpLocalIds] = await Promise.all([
+      const [
+        periodOrderIds,
+        updatedOrderIds,
+        claimAffectedIds,
+        followUpLocalIds,
+      ] = await Promise.all([
         fetchOrderIdsInPeriod(account, tokenRef, isoStart, isoEnd),
+        fetchUpdatedOrderIdsInWindows(account, tokenRef, isoStart, isoEnd),
+        fetchRecentClaimAffectedOrderIds({
+          scope,
+          account,
+          tokenRef,
+        }).catch(() => [] as number[]),
         fetchFollowUpLocalOrderIds({
           scope,
           sellerId: account.seller_id,
@@ -1234,8 +1558,15 @@ export async function syncMercadoLivreSales(params: {
         }),
       ]);
 
-      pendingOrdersChecked += followUpLocalIds.length;
-      const combinedOrderIds = Array.from(new Set([...periodOrderIds, ...followUpLocalIds]));
+      pendingOrdersChecked += followUpLocalIds.length + claimAffectedIds.length;
+      const combinedOrderIds = Array.from(
+        new Set([
+          ...periodOrderIds,
+          ...updatedOrderIds,
+          ...claimAffectedIds,
+          ...followUpLocalIds,
+        ])
+      );
       ordersFetched += combinedOrderIds.length;
 
       if (combinedOrderIds.length === 0) {

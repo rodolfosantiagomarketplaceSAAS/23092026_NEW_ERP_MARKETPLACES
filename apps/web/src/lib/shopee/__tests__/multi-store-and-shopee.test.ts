@@ -7,9 +7,11 @@ import {
 } from "../../stores/store-scope";
 import { signShopeeV2Request } from "../../integrations/shopee/oauth";
 import {
+  isConfirmedShopeeReturnStatus,
   parseLocalizedCurrency,
   parseShopeeReportDate,
   parseSpreadsheetBuffer,
+  resolveShopeeOrderStatus,
 } from "../spreadsheet-parser";
 import { buildMercadoLivreHierarchy, type MyListingItem } from "../../catalogo/mlGroupingEngine";
 import { getOfficialMlSaleCode } from "../../../components/vendas/formatters";
@@ -244,4 +246,57 @@ test("Assinatura oficial HMAC-SHA256 Shopee Open Platform V2 e consolidação fi
   assert.equal(consolidated.kpis.valid_orders_count, 2);
   assert.equal(consolidated.kpis.gross_valid_sales, 350);
   assert.equal(consolidated.kpis.net_operational_profit_total, 172);
+});
+
+test("Shopee Opção 2A: resolveShopeeOrderStatus detecta devoluções pós-envio na API/planilha mantendo disputas em análise sem falso estorno", () => {
+  // Pedido "Concluído" na planilha/API mas com Devolução/Reembolso aprovado ("REFUND_PAID" ou "Reembolso Concluído")
+  assert.equal(
+    resolveShopeeOrderStatus({
+      rawOrderStatus: "COMPLETED",
+      rawReturnRefundStatus: "REFUND_PAID",
+      hadEnteredTransit: true,
+    }),
+    "returned"
+  );
+  assert.equal(
+    resolveShopeeOrderStatus({
+      rawOrderStatus: "Concluído",
+      rawReturnRefundStatus: "Aprovado",
+      hadEnteredTransit: true,
+    }),
+    "returned"
+  );
+
+  // Pedido cancelado após envio/rastreio registrado -> classificado como devolução pós-envio ("returned")
+  assert.equal(
+    resolveShopeeOrderStatus({
+      rawOrderStatus: "CANCELLED",
+      rawReturnRefundStatus: "",
+      hadEnteredTransit: true,
+    }),
+    "returned"
+  );
+
+  // Pedido cancelado antes do envio -> "cancelled"
+  assert.equal(
+    resolveShopeeOrderStatus({
+      rawOrderStatus: "CANCELLED",
+      rawReturnRefundStatus: "",
+      hadEnteredTransit: false,
+    }),
+    "cancelled"
+  );
+
+  // Solicitação de devolução apenas aberta ("REQUESTED" / "Em análise") ou recusada -> não marca devolvida prematuramente (Opção 2A)
+  assert.equal(isConfirmedShopeeReturnStatus("REQUESTED"), false);
+  assert.equal(isConfirmedShopeeReturnStatus("JUDGING"), false);
+  assert.equal(isConfirmedShopeeReturnStatus("Em análise"), false);
+  assert.equal(
+    resolveShopeeOrderStatus({
+      rawOrderStatus: "COMPLETED",
+      rawReturnRefundStatus: "REQUESTED",
+      hadEnteredTransit: true,
+    }),
+    "delivered"
+  );
 });

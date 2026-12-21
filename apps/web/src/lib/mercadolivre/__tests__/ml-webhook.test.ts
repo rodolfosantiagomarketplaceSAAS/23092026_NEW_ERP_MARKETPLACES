@@ -76,6 +76,70 @@ test("parseMlWebhookTarget ignora tópicos não relacionados ou resources malfor
   assert.equal(resSsrf.kind, "ignored");
 });
 
+test("parseMlWebhookTarget reconhece webhooks de devolução/reclamação (claims, post_purchase) e estorno (payments, collections) bloqueando SSRF", () => {
+  const parsedClaimV1 = parseMlWebhookTarget(
+    mlWebhookPayloadSchema.parse({
+      resource: "/post-purchase/v1/claims/5291234567",
+      user_id: 3398590895,
+      topic: "claims",
+    })
+  );
+  const parsedPostPurchaseReturn = parseMlWebhookTarget(
+    mlWebhookPayloadSchema.parse({
+      resource: "/post-purchase/v2/claims/5291234567/returns",
+      user_id: "3398590895",
+      topic: "post_purchase",
+    })
+  );
+  const parsedPaymentRefund = parseMlWebhookTarget(
+    mlWebhookPayloadSchema.parse({
+      resource: "/v1/payments/2000016296419337",
+      user_id: 3398590895,
+      topic: "payments",
+    })
+  );
+  const parsedCollectionRefund = parseMlWebhookTarget(
+    mlWebhookPayloadSchema.parse({
+      resource: "/collections/2000016296419337",
+      user_id: 3398590895,
+      topic: "collections",
+    })
+  );
+  const blockedClaimSsrf = parseMlWebhookTarget(
+    mlWebhookPayloadSchema.parse({
+      resource: "https://attacker.tld/post-purchase/v1/claims/5291234567",
+      user_id: 3398590895,
+      topic: "claims",
+    })
+  );
+
+  assert.deepEqual(parsedClaimV1, {
+    kind: "claim",
+    claimId: "5291234567",
+    sellerId: "3398590895",
+    topic: "claims",
+  });
+  assert.deepEqual(parsedPostPurchaseReturn, {
+    kind: "claim",
+    claimId: "5291234567",
+    sellerId: "3398590895",
+    topic: "post_purchase",
+  });
+  assert.deepEqual(parsedPaymentRefund, {
+    kind: "payment",
+    paymentId: "2000016296419337",
+    sellerId: "3398590895",
+    topic: "payments",
+  });
+  assert.deepEqual(parsedCollectionRefund, {
+    kind: "payment",
+    paymentId: "2000016296419337",
+    sellerId: "3398590895",
+    topic: "collections",
+  });
+  assert.equal(blockedClaimSsrf.kind, "ignored");
+});
+
 test("verifyMlWebhookSecret e verifyMlApplicationId validam autenticidade da origem", () => {
   // Arrange & Act & Assert
   assert.equal(
