@@ -7,6 +7,8 @@ import {
 } from "@/lib/validators/ml-webhook";
 import {
   syncMercadoLivreItemBySeller,
+  syncMercadoLivreOrderByClaim,
+  syncMercadoLivreOrderByPayment,
   syncMercadoLivreOrderByShipment,
   syncMercadoLivreSingleOrderBySeller,
 } from "@/lib/mercadolivre/webhook-sync";
@@ -114,6 +116,29 @@ export async function POST(request: NextRequest) {
         shipmentId: target.shipmentId,
       });
       return NextResponse.json({ ok: true, kind: "shipment", ...outcome }, { status: 200 });
+    }
+
+    if (target.kind === "claim") {
+      const outcome = await syncMercadoLivreOrderByClaim({
+        sellerId: target.sellerId,
+        claimId: target.claimId,
+      });
+      try {
+        await dispatchTelegramTaskNonBlocking(() =>
+          handleMercadoLivreWebhookTelegramAlert(parsed.data)
+        );
+      } catch {
+        // Isolamento total: erros no alerta do Telegram jamais afetam o webhook
+      }
+      return NextResponse.json({ ok: true, kind: "claim", ...outcome }, { status: 200 });
+    }
+
+    if (target.kind === "payment") {
+      const outcome = await syncMercadoLivreOrderByPayment({
+        sellerId: target.sellerId,
+        paymentId: target.paymentId,
+      });
+      return NextResponse.json({ ok: true, kind: "payment", ...outcome }, { status: 200 });
     }
 
     const outcome = await syncMercadoLivreItemBySeller({

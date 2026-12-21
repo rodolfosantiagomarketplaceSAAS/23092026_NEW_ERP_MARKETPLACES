@@ -19,6 +19,8 @@ export type ParsedMlWebhookTarget =
   | { kind: "order"; orderId: number; sellerId: string }
   | { kind: "shipment"; shipmentId: number; sellerId: string }
   | { kind: "item"; mlbId: string; sellerId: string }
+  | { kind: "claim"; claimId: string; sellerId: string; topic: string }
+  | { kind: "payment"; paymentId: string; sellerId: string; topic: string }
   | { kind: "ignored"; reason: string; topic: string };
 
 /**
@@ -105,6 +107,26 @@ export function parseMlWebhookTarget(payload: MlWebhookPayload): ParsedMlWebhook
       return { kind: "ignored", reason: "invalid_item_resource", topic };
     }
     return { kind: "item", mlbId: match[1].toUpperCase(), sellerId };
+  }
+
+  if (topic === "claims" || topic === "post_purchase") {
+    const match = resource.match(
+      /^\/?(?:post-purchase\/)?(?:v[12]\/)?claims\/(\d+)(?:\/.*)?$/i
+    );
+    if (!match) {
+      return { kind: "ignored", reason: "invalid_claim_resource", topic };
+    }
+    return { kind: "claim", claimId: match[1], sellerId, topic };
+  }
+
+  if (topic === "payments" || topic === "collections") {
+    const match = resource.match(
+      /^\/?(?:(?:v1\/)?payments|collections)\/(\d+)(?:\/.*)?$/i
+    );
+    if (!match) {
+      return { kind: "ignored", reason: "invalid_payment_resource", topic };
+    }
+    return { kind: "payment", paymentId: match[1], sellerId, topic };
   }
 
   return { kind: "ignored", reason: "unsupported_topic", topic };

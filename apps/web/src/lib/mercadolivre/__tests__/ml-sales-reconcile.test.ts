@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyPackShippingProration,
+  computeLastUpdatedSyncWindows,
+  evaluateMlClaimReturnOutcome,
   extractSaleFeeCampaignRebate,
+  hasConfirmedPaymentRefund,
   reconcileOrderFinancials,
+  resolveMlOrderStatus,
   type ExtractedOrderDraft,
 } from "../financial-reconciliation";
 
@@ -637,4 +641,197 @@ test("carrinho multi-item CXDE (nenhum pagamento com shp_* em charges_details): 
   assert.equal(drafts[1].ml_shipping_cost, 6.56);
   assert.equal(drafts[0].mp_net_released, 42.96);
   assert.equal(drafts[1].mp_net_released, 28.64);
+});
+
+test("devolução real #2000016296419339 (Eli Alcantara R$ 47,92, comprada 27/11 e devolvida 21/12): zera comissão (R$ 5,75 estornados) e frete (R$ 6,85 estornados) sem recompor sale_fee nem CXDE e marca status returned", () => {
+  // Arrange — Pagamento #2000016296419337 DEVOLVIDO (com snapshot antigo net_received_amount: 35.32 no MP)
+  const refundedPayments = [
+    {
+      id: 2000016296419337,
+      status: "refunded",
+      transaction_amount: 47.92,
+      transaction_amount_refunded: 47.92,
+      transaction_details: {
+        net_received_amount: 35.32,
+        total_paid_amount: 47.92,
+      },
+      charges_details: [
+        {
+          name: "ml_sale_fee",
+          type: "fee",
+          accounts: { from: "collector", to: "ml" },
+          amounts: { original: 5.75, refunded: 5.75 },
+        },
+        {
+          name: "shp_xd_drop_off",
+          type: "shipping",
+          accounts: { from: "collector", to: "1745333938" },
+          amounts: { original: 6.85, refunded: 6.85 },
+        },
+      ],
+    },
+  ];
+
+  // Pós-venda com pacote devolvido em 21/12 13:27 e revisão aberta até quinta-feira ("Já revisei")
+  const claimOutcome = evaluateMlClaimReturnOutcome({
+    claim: {
+      id: 5299988776,
+      resource: "order",
+      resource_id: 2000016296419339,
+      type: "returns",
+      stage: "claim",
+      status: "opened",
+      reason_id: "PDD9904",
+    },
+    claimReturn: {
+      status: "delivered",
+      status_money: "refunded",
+      shipments: [
+        {
+          shipment_id: 49111222333,
+          status: "delivered",
+          destination: { name: "seller_address" },
+        },
+      ],
+    },
+    reasonLabel:
+      "O comprador disse que chegou em boas condições, mas o comprador não quer mais o produto (PDD9904)",
+    hadEnteredTransit: true,
+  });
+
+  const resolvedStatus = resolveMlOrderStatus({
+    orderStatus: "paid",
+    orderTags: ["paid", "delivered"],
+    detailedPayments: refundedPayments,
+    shipment: { status: "delivered", substatus: null },
+    shippedAt: "2026-11-27T15:00:00.000Z",
+    claimOutcome,
+  });
+
+  const financials = reconcileOrderFinancials({
+    grossSaleAmount: 47.92,
+    orderItemsSaleFeeTotal: 5.75, // order_items[].sale_fee permanece 5.75 na API /orders/{id}
+    shipmentSellerCost: 6.85, // /shipments/48650383755/costs permanece 6.85 no envio de ida
+    payments: refundedPayments,
+  });
+
+  // Assert
+  assert.equal(claimOutcome.outcome, "returned");
+  assert.equal(resolvedStatus.status, "returned");
+  assert.ok(
+    resolvedStatus.cancellationReason?.includes("não quer mais o produto")
+  );
+  assert.equal(financials.mlCommissionAmount, 0);
+  assert.equal(financials.mlCommissionPct, 0);
+  assert.equal(financials.mlShippingCost, 0);
+  assert.equal(financials.mlPromoRebate, 0);
+  assert.equal(financials.mpNetReleased, 0);
+  assert.equal(financials.mpReleaseStatus, "cancelled");
+});
+
+test("devolução com frete retido pelo ML (defeito) preserva o encargo real de frete no detalhamento mantendo comissão estornada e líquido MP zerado", () => {
+  const financials = reconcileOrderFinancials({
+    grossSaleAmount: 47.92,
+    orderItemsSaleFeeTotal: 5.75,
+    shipmentSellerCost: 6.85,
+    payments: [
+      {
+        id: 2000016296419999,
+        status: "refunded",
+        transaction_amount: 47.92,
+        transaction_amount_refunded: 47.92,
+        transaction_details: { net_received_amount: 35.32, total_paid_amount: 47.92 },
+        charges_details: [
+          {
+            name: "ml_sale_fee",
+            type: "fee",
+            accounts: { from: "collector", to: "ml" },
+            amounts: { original: 5.75, refunded: 5.75 },
+          },
+          {
+            name: "shp_xd_drop_off",
+            type: "shipping",
+            accounts: { from: "collector", to: "1745333938" },
+            amounts: { original: 6.85, refunded: 0 }, // ML reteve o frete
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(financials.mlCommissionAmount, 0);
+  assert.equal(financials.mlShippingCost, 6.85);
+  assert.equal(financials.mpNetReleased, 0);
+});
+
+test("Opção 2A: pedido com 1ª tentativa de cartão recusada (rejected) + 2ª estornada (refunded ou bpp_refunded) é detectado como devolvido, enquanto disputa em aberto sem estorno continua válida", () => {
+  // 1) Cartão recusado na 1ª tentativa + aprovado e depois devolvido na 2ª tentativa
+  assert.equal(
+    hasConfirmedPaymentRefund([
+      { id: 1, status: "rejected", transaction_amount: 47.92 },
+      { id: 2, status: "refunded", transaction_amount: 47.92 },
+    ]),
+    true
+  );
+
+  // 2) Compra Garantida (status approved + status_detail bpp_refunded)
+  assert.equal(
+    hasConfirmedPaymentRefund([
+      { id: 3, status: "approved", status_detail: "bpp_refunded", transaction_amount: 89.9 },
+    ]),
+    true
+  );
+
+  // 3) Disputa/devolução apenas aberta ("A caminho") sem estorno financeiro ainda -> permanece delivered (Opção 2A)
+  const openInTransitClaim = evaluateMlClaimReturnOutcome({
+    claim: { id: 900, status: "opened", stage: "claim", type: "returns" },
+    claimReturn: {
+      status: "shipped",
+      status_money: "retained",
+      shipments: [{ shipment_id: 777, status: "shipped", destination: { name: "seller_address" } }],
+    },
+    reasonLabel: "Arrependimento",
+    hadEnteredTransit: true,
+  });
+  assert.equal(openInTransitClaim.outcome, "none");
+
+  const stillValidStatus = resolveMlOrderStatus({
+    orderStatus: "paid",
+    orderTags: ["delivered"],
+    detailedPayments: [{ id: 10, status: "in_mediation", transaction_amount: 47.92 }],
+    shipment: { status: "delivered" },
+    shippedAt: "2026-11-27T15:00:00.000Z",
+    claimOutcome: openInTransitClaim,
+  });
+  assert.equal(stillValidStatus.status, "delivered");
+});
+
+test("Opção 3A: computeLastUpdatedSyncWindows cobre últimos 15 dias + período filtrado para capturar em 21/12 devoluções de vendas de 27/11", () => {
+  const nowDec21 = Date.parse("2026-12-21T16:15:00.000-03:00");
+
+  // Auto-sync diário (20/12 a 21/12) expande automaticamente para cobrir 15 dias de atualizações (06/12 a 21/12)
+  const autoSyncWindows = computeLastUpdatedSyncWindows({
+    isoStart: "2026-12-20T00:00:00.000-03:00",
+    isoEnd: "2026-12-21T23:59:59.999-03:00",
+    nowMs: nowDec21,
+  });
+  assert.equal(autoSyncWindows.length, 1);
+  const dec21ReturnEventMs = Date.parse("2026-12-21T13:27:00.000-03:00");
+  assert.ok(Date.parse(autoSyncWindows[0].isoStart) <= Date.parse("2026-12-06T17:00:00.000-03:00"));
+  assert.ok(
+    dec21ReturnEventMs >= Date.parse(autoSyncWindows[0].isoStart) &&
+      dec21ReturnEventMs <= Date.parse(autoSyncWindows[0].isoEnd)
+  );
+
+  // Mesmo sincronizando Novembro (01/11 a 30/11) em 21/12, mantém a janela recente de 15 dias (06/12 a 21/12)
+  const novSyncWindows = computeLastUpdatedSyncWindows({
+    isoStart: "2026-11-01T00:00:00.000-03:00",
+    isoEnd: "2026-11-30T23:59:59.999-03:00",
+    nowMs: nowDec21,
+  });
+  assert.equal(novSyncWindows.length, 2);
+  assert.ok(
+    dec21ReturnEventMs >= Date.parse(novSyncWindows[0].isoStart) &&
+      dec21ReturnEventMs <= Date.parse(novSyncWindows[0].isoEnd)
+  );
 });

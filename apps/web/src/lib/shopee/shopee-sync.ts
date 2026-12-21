@@ -9,13 +9,23 @@ import {
 import { shopeeShopGet } from "@/lib/integrations/shopee/oauth";
 import { loadErpWorkspaceData } from "@/lib/erp/erp-repository";
 import { isMissingColumnError, isMissingTableError } from "@/lib/mercadolivre/tenant-scope";
+import { computeLastUpdatedSyncWindows } from "@/lib/mercadolivre/financial-reconciliation";
 import type { ErpListingLink, ErpProductWithSummary } from "@/types/erp-products";
 import type { ProductCostTemplate } from "@/types/ml-sales";
 import {
+  isConfirmedShopeeReturnStatus,
+  mapShopeeStatusToErp,
   parseLocalizedCurrency,
   parseShopeeReportDate,
   parseSpreadsheetBuffer,
+  resolveShopeeOrderStatus,
 } from "./spreadsheet-parser";
+
+export {
+  isConfirmedShopeeReturnStatus,
+  mapShopeeStatusToErp,
+  resolveShopeeOrderStatus,
+};
 
 function round2(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -28,41 +38,6 @@ function pickCol(row: Record<string, string>, candidates: string[]): string {
     if (val !== undefined && val !== "") return val.trim();
   }
   return "";
-}
-
-export function mapShopeeStatusToErp(
-  rawStatus?: string | null
-): "paid" | "shipped" | "delivered" | "cancelled" | "returned" {
-  const s = (rawStatus || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
-
-  if (
-    s.includes("devol") ||
-    s.includes("reembols") ||
-    s.includes("return") ||
-    s.includes("refund")
-  ) {
-    return "returned";
-  }
-  if (s.includes("cancel") || s === "unpaid" || s.includes("nao_pago")) {
-    return "cancelled";
-  }
-  if (s.includes("concluid") || s.includes("entregue") || s === "completed") {
-    return "delivered";
-  }
-  if (
-    s.includes("enviado") ||
-    s.includes("transito") ||
-    s === "shipped" ||
-    s === "to_confirm_receive" ||
-    s === "processed"
-  ) {
-    return "shipped";
-  }
-  return "paid";
 }
 
 interface SharedCostLookup {
@@ -316,7 +291,8 @@ export async function importShopeeSpreadsheet(params: {
 async function importShopeeOrdersRows(
   scope: IntegrationScope,
   account: MarketplaceAccountInfo,
-  rows: Array<Record<string, string>>
+  rows: Array<Record<string, string>>,
+  importSource: "shopee_sheet" | "shopee_api" = "shopee_sheet"
 ): Promise<number> {
   const admin = createSupabaseAdminClient();
   const lookup = await loadSharedCostLookup(scope);
@@ -360,11 +336,18 @@ async function importShopeeOrdersRows(
     if (!orderSn) continue;
 
     const rawStatus = pickCol(row, ["status_do_pedido", "order_status", "status"]);
-    const status = mapShopeeStatusToErp(rawStatus);
+    const rawReturnRefundStatus = pickCol(row, [
+      "status_da_devolucao_reembolso",
+      "status_de_devolucao_reembolso",
+      "return_refund_status",
+      "return_status",
+    ]);
     const cancelReason =
       pickCol(row, [
         "motivo_do_cancelamento",
         "cancel_reason",
+        "motivo_da_devolucao",
+        "return_reason",
         "status_da_devolucao_reembolso",
         "observacao_do_comprador",
       ]) || null;
@@ -398,6 +381,14 @@ async function importShopeeOrdersRows(
         "data_de_entrega",
       ])
     );
+    const trackingEarly =
+      pickCol(row, ["numero_de_rastreamento", "tracking_number"]) || null;
+
+    const status = resolveShopeeOrderStatus({
+      rawOrderStatus: rawStatus,
+      rawReturnRefundStatus,
+      hadEnteredTransit: Boolean(shippedAt || deliveredAt || trackingEarly),
+    });
 
     const sku =
       pickCol(row, [
@@ -568,13 +559,36 @@ async function importShopeeOrdersRows(
       ? existingShipped ?? d.shipped_at
       : d.shipped_at ?? existingShipped;
 
+    const resolvedDeliveredAt =
+      d.delivered_at ?? (existing?.delivered_at ? String(existing.delivered_at) : null);
+    const resolvedTracking =
+      d.tracking_number ??
+      (existing?.tracking_number ? String(existing.tracking_number) : null);
+
+    // Se o pedido veio como `cancelled` após já ter sido enviado/entregue no histórico, classifica como devolução pós-envio (`returned`)
+    const finalStatus =
+      d.status === "cancelled" &&
+      Boolean(resolvedShippedAt || resolvedDeliveredAt || resolvedTracking)
+        ? "returned"
+        : d.status;
+    const isCancelledOrReturnedOrder =
+      finalStatus === "cancelled" || finalStatus === "returned";
+
     const commPct =
       d.gross_sale_amount > 0 && d.commission_amount > 0
         ? round2((d.commission_amount / d.gross_sale_amount) * 100)
         : 0;
-    const escrowNet = round2(
-      Math.max(0, d.gross_sale_amount - d.commission_amount - d.shipping_cost + d.voucher_rebate)
-    );
+    const escrowNet = isCancelledOrReturnedOrder
+      ? 0
+      : round2(
+          Math.max(
+            0,
+            d.gross_sale_amount -
+              d.commission_amount -
+              d.shipping_cost +
+              d.voucher_rebate
+          )
+        );
 
     return {
       organization_id: scope.organizationId,
@@ -584,16 +598,20 @@ async function importShopeeOrdersRows(
       store_name: account.account_name,
       order_sn: d.order_sn,
       order_line_key: d.order_line_key,
-      tracking_number: d.tracking_number,
+      tracking_number: resolvedTracking,
       logistic_type: d.logistic_type || "shopee_xpress",
       order_date: d.order_date,
       shipping_deadline: d.shipping_deadline,
       shipped_at: resolvedShippedAt,
       api_shipped_at: d.shipped_at ?? (existing?.api_shipped_at ? String(existing.api_shipped_at) : null),
       shipped_at_manual: isManualShip,
-      delivered_at: d.delivered_at ?? (existing?.delivered_at ? String(existing.delivered_at) : null),
-      status: d.status,
-      cancellation_reason: d.cancellation_reason,
+      delivered_at: resolvedDeliveredAt,
+      status: finalStatus,
+      cancellation_reason:
+        d.cancellation_reason ??
+        (isCancelledOrReturnedOrder && existing?.cancellation_reason
+          ? String(existing.cancellation_reason)
+          : null),
       item_id: d.item_id,
       model_id: d.model_id,
       sku: d.sku,
@@ -620,14 +638,18 @@ async function importShopeeOrdersRows(
       shopee_shipping_cost: d.shipping_cost,
       shopee_seller_voucher_rebate: d.voucher_rebate,
       escrow_net_released: escrowNet,
-      escrow_release_status: d.status === "delivered" ? "released" : "pending",
+      escrow_release_status: isCancelledOrReturnedOrder
+        ? "cancelled"
+        : finalStatus === "delivered"
+        ? "released"
+        : "pending",
       tax_pct: costResolved.taxPct,
       cost_material: costResolved.costMaterial,
       cost_packaging: costResolved.costPackaging,
       cost_logistics: costResolved.costLogistics,
       cost_printing: costResolved.costPrinting,
       cost_accessories_kit: costResolved.costAccessoriesKit,
-      import_source: "shopee_sheet",
+      import_source: importSource,
     };
   });
 
@@ -1050,9 +1072,12 @@ export async function syncShopeeSalesFromApi(params: {
     return { accountsSynced: 0, ordersUpserted: 0, errors };
   }
 
-  const fromSec = Math.floor(Date.parse(`${params.from}T00:00:00.000-03:00`) / 1000);
-  const toSec = Math.floor(Date.parse(`${params.to}T23:59:59.999-03:00`) / 1000);
+  const isoStart = `${params.from}T00:00:00.000-03:00`;
+  const isoEnd = `${params.to}T23:59:59.999-03:00`;
+  const fromSec = Math.floor(Date.parse(isoStart) / 1000);
+  const toSec = Math.floor(Date.parse(isoEnd) / 1000);
   const FIFTEEN_DAYS_SEC = 14 * 24 * 3600;
+  const updateWindows = computeLastUpdatedSyncWindows({ isoStart, isoEnd });
 
   for (const account of shopeeAccounts) {
     const config = resolveAccountShopeeConfig(account.metadata);
@@ -1061,7 +1086,13 @@ export async function syncShopeeSalesFromApi(params: {
     const token = await getActiveMarketplaceToken("shopee", params.scope, account.seller_id);
     if (!token) continue;
 
-    const orderSns: string[] = [];
+    const orderSnSet = new Set<string>();
+    const confirmedReturnByOrderSn = new Map<
+      string,
+      { status: string; reason: string }
+    >();
+
+    // 1. Busca pedidos por `create_time` no período selecionado
     for (let winStart = fromSec; winStart <= toSec; winStart += FIFTEEN_DAYS_SEC) {
       const winEnd = Math.min(toSec, winStart + FIFTEEN_DAYS_SEC - 1);
       let cursor = "";
@@ -1093,13 +1124,86 @@ export async function syncShopeeSalesFromApi(params: {
         }
 
         for (const o of listRes.data.order_list ?? []) {
-          if (o.order_sn) orderSns.push(o.order_sn);
+          if (o.order_sn) orderSnSet.add(String(o.order_sn).toUpperCase());
         }
         if (!listRes.data.more || !listRes.data.next_cursor) break;
         cursor = listRes.data.next_cursor;
       }
     }
 
+    // 2. Opção 3A: Busca pedidos atualizados recentemente (`update_time`: últimos 15 dias + janela filtrada)
+    // para capturar devoluções/cancelamentos tardios de vendas compradas em meses anteriores
+    for (const uWin of updateWindows) {
+      const uStartSec = Math.floor(Date.parse(uWin.isoStart) / 1000);
+      const uEndSec = Math.floor(Date.parse(uWin.isoEnd) / 1000);
+      if (!Number.isFinite(uStartSec) || !Number.isFinite(uEndSec) || uEndSec < uStartSec) {
+        continue;
+      }
+
+      for (let winStart = uStartSec; winStart <= uEndSec; winStart += FIFTEEN_DAYS_SEC) {
+        const winEnd = Math.min(uEndSec, winStart + FIFTEEN_DAYS_SEC - 1);
+        let cursor = "";
+        for (let page = 0; page < 15; page++) {
+          const listRes = await shopeeShopGet<{
+            order_list?: Array<{ order_sn: string }>;
+            more?: boolean;
+            next_cursor?: string;
+          }>({
+            config,
+            apiPath: "/api/v2/order/get_order_list",
+            accessToken: token,
+            shopId: account.seller_id,
+            query: {
+              time_range_field: "update_time",
+              time_from: winStart,
+              time_to: winEnd,
+              page_size: 50,
+              cursor: cursor || undefined,
+            },
+          });
+
+          if (!listRes.ok || !listRes.data) break;
+          for (const o of listRes.data.order_list ?? []) {
+            if (o.order_sn) orderSnSet.add(String(o.order_sn).toUpperCase());
+          }
+          if (!listRes.data.more || !listRes.data.next_cursor) break;
+          cursor = listRes.data.next_cursor;
+        }
+      }
+    }
+
+    // 3. Consulta devoluções/reembolsos recentes (`/api/v2/returns/get_return_list`) para capturar
+    // pedidos `COMPLETED` que sofreram reembolso aprovado (`ACCEPTED` / `REFUND_PAID`)
+    const returnsRes = await shopeeShopGet<{
+      return?: Array<{
+        return_sn?: string;
+        order_sn?: string;
+        status?: string;
+        reason?: string;
+        text_reason?: string;
+      }>;
+    }>({
+      config,
+      apiPath: "/api/v2/returns/get_return_list",
+      accessToken: token,
+      shopId: account.seller_id,
+      query: { page_no: 0, page_size: 50 },
+    }).catch(() => null);
+
+    for (const ret of returnsRes?.data?.return ?? []) {
+      const ordSn = String(ret?.order_sn || "").trim().toUpperCase();
+      const retSt = String(ret?.status || "").trim().toUpperCase();
+      if (!ordSn || !isConfirmedShopeeReturnStatus(retSt)) continue;
+      orderSnSet.add(ordSn);
+      confirmedReturnByOrderSn.set(ordSn, {
+        status: retSt,
+        reason:
+          String(ret?.text_reason || ret?.reason || "").trim() ||
+          "Devolução / Reembolso aprovado na Shopee",
+      });
+    }
+
+    const orderSns = Array.from(orderSnSet);
     if (orderSns.length === 0) {
       accountsSynced++;
       continue;
@@ -1116,30 +1220,38 @@ export async function syncShopeeSalesFromApi(params: {
         query: {
           order_sn_list: chunk.join(","),
           response_optional_fields:
-            "item_list,buyer_username,cancel_reason,shipping_carrier,ship_by_date,pay_time",
+            "item_list,buyer_username,cancel_reason,buyer_cancel_reason,shipping_carrier,ship_by_date,pay_time",
         },
       });
 
       for (const ord of detailRes.data?.order_list ?? []) {
+        const cleanOrderSn = String(ord.order_sn || "").trim().toUpperCase();
+        const confirmedRet = confirmedReturnByOrderSn.get(cleanOrderSn);
+        const cancelOrReturnReason =
+          confirmedRet?.reason ||
+          (ord.cancel_reason ? String(ord.cancel_reason) : "") ||
+          (ord.buyer_cancel_reason ? String(ord.buyer_cancel_reason) : "");
+
         const items = Array.isArray(ord.item_list) && ord.item_list.length > 0 ? ord.item_list : [{}];
         for (const it of items) {
           const qty = Number(it.model_quantity_purchased || 1);
           const price = Number(it.model_discounted_price ?? it.model_original_price ?? 0);
           syntheticRows.push({
-            id_do_pedido: String(ord.order_sn),
+            id_do_pedido: cleanOrderSn,
             status_do_pedido: String(ord.order_status || "READY_TO_SHIP"),
-            motivo_do_cancelamento: ord.cancel_reason ? String(ord.cancel_reason) : "",
+            status_da_devolucao_reembolso: confirmedRet?.status || "",
+            motivo_do_cancelamento: cancelOrReturnReason,
             data_de_criacao_do_pedido: ord.create_time
               ? new Date(Number(ord.create_time) * 1000).toISOString()
               : new Date().toISOString(),
             data_prevista_de_envio: ord.ship_by_date
               ? new Date(Number(ord.ship_by_date) * 1000).toISOString()
               : "",
-            id_do_produto: String(it.item_id || ord.order_sn),
+            id_do_produto: String(it.item_id || cleanOrderSn),
             id_da_variacao: it.model_id ? String(it.model_id) : "",
             nome_da_variacao: it.model_name ? String(it.model_name) : "",
             sku_principal: String(it.model_sku || it.item_sku || ""),
-            nome_do_produto: String(it.item_name || `Pedido Shopee ${ord.order_sn}`),
+            nome_do_produto: String(it.item_name || `Pedido Shopee ${cleanOrderSn}`),
             quantidade: String(qty),
             subtotal_do_produto: String(round2(price * qty)),
             nome_de_usuario_comprador: String(ord.buyer_username || "Comprador Shopee"),
@@ -1150,10 +1262,218 @@ export async function syncShopeeSalesFromApi(params: {
     }
 
     if (syntheticRows.length > 0) {
-      ordersUpserted += await importShopeeOrdersRows(params.scope, account, syntheticRows);
+      ordersUpserted += await importShopeeOrdersRows(
+        params.scope,
+        account,
+        syntheticRows,
+        "shopee_api"
+      );
     }
     accountsSynced++;
   }
 
   return { accountsSynced, ordersUpserted, errors };
+}
+
+/**
+ * Sincroniza em tempo real mudanças de status e devoluções/reembolsos recebidos no Webhook da Shopee
+ * (`code: 3` `order_status_push` e `code: 29` `return`).
+ */
+export async function syncShopeeOrderFromWebhook(
+  rawPayload: unknown
+): Promise<{ synced: boolean; ordersUpserted: number; reason?: string }> {
+  if (!rawPayload || typeof rawPayload !== "object") {
+    return { synced: false, ordersUpserted: 0, reason: "invalid_payload" };
+  }
+
+  const body = rawPayload as Record<string, unknown>;
+  const data =
+    body.data && typeof body.data === "object"
+      ? (body.data as Record<string, unknown>)
+      : body;
+
+  const shopId = String(body.shop_id ?? data.shop_id ?? "").trim();
+  if (!shopId) {
+    return { synced: false, ordersUpserted: 0, reason: "missing_shop_id" };
+  }
+
+  let orderSn = String(data.ordersn ?? data.order_sn ?? "")
+    .trim()
+    .toUpperCase();
+  const returnSn = String(data.returnsn ?? data.return_sn ?? "").trim();
+  const pushStatus = String(
+    data.status ?? data.order_status ?? data.return_status ?? ""
+  )
+    .trim()
+    .toUpperCase();
+  let returnReason =
+    typeof data.reason === "string" && data.reason.trim()
+      ? data.reason.trim()
+      : "";
+
+  if (!orderSn && !returnSn) {
+    return { synced: false, ordersUpserted: 0, reason: "no_order_or_return_sn" };
+  }
+
+  const admin = createSupabaseAdminClient();
+  const { data: row } = await admin
+    .from("marketplace_integrations")
+    .select("id, user_id, organization_id, account_name, seller_id, is_active, status, metadata")
+    .eq("platform", "shopee")
+    .eq("seller_id", shopId)
+    .eq("is_active", true)
+    .order("updated_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (!row || !row.user_id) {
+    return { synced: false, ordersUpserted: 0, reason: "shop_not_connected" };
+  }
+
+  const scope: IntegrationScope = {
+    userId: String(row.user_id),
+    organizationId: row.organization_id ? String(row.organization_id) : null,
+  };
+
+  const tenantAccounts = await getMarketplaceIntegrations(scope);
+  const account = tenantAccounts.find(
+    (a) => a.platform === "shopee" && a.seller_id === shopId
+  );
+  if (!account) {
+    return { synced: false, ordersUpserted: 0, reason: "account_not_resolved" };
+  }
+
+  const config = resolveAccountShopeeConfig(account.metadata);
+  const token = config
+    ? await getActiveMarketplaceToken("shopee", scope, shopId)
+    : null;
+
+  let resolvedReturnStatus = "";
+  if (config && token && returnSn) {
+    const retRes = await shopeeShopGet<{
+      order_sn?: string;
+      status?: string;
+      reason?: string;
+      text_reason?: string;
+    }>({
+      config,
+      apiPath: "/api/v2/returns/get_return_detail",
+      accessToken: token,
+      shopId,
+      query: { return_sn: returnSn },
+    }).catch(() => null);
+
+    if (retRes?.ok && retRes.data) {
+      if (retRes.data.order_sn) {
+        orderSn = String(retRes.data.order_sn).trim().toUpperCase();
+      }
+      resolvedReturnStatus = String(retRes.data.status || pushStatus || "").toUpperCase();
+      returnReason =
+        String(retRes.data.text_reason || retRes.data.reason || returnReason || "").trim();
+    }
+  } else if (returnSn) {
+    resolvedReturnStatus = pushStatus;
+  }
+
+  if (config && token && orderSn) {
+    const detailRes = await shopeeShopGet<{ order_list?: Array<Record<string, any>> }>({
+      config,
+      apiPath: "/api/v2/order/get_order_detail",
+      accessToken: token,
+      shopId,
+      query: {
+        order_sn_list: orderSn,
+        response_optional_fields:
+          "item_list,buyer_username,cancel_reason,buyer_cancel_reason,shipping_carrier,ship_by_date,pay_time",
+      },
+    }).catch(() => null);
+
+    const ord = detailRes?.data?.order_list?.[0];
+    if (ord) {
+      const confirmedRet = isConfirmedShopeeReturnStatus(resolvedReturnStatus);
+      const cancelOrRetReason =
+        (confirmedRet ? returnReason : "") ||
+        (ord.cancel_reason ? String(ord.cancel_reason) : "") ||
+        (ord.buyer_cancel_reason ? String(ord.buyer_cancel_reason) : "") ||
+        returnReason;
+      const items =
+        Array.isArray(ord.item_list) && ord.item_list.length > 0 ? ord.item_list : [{}];
+      const syntheticRows: Array<Record<string, string>> = items.map((it: Record<string, any>) => {
+        const qty = Number(it.model_quantity_purchased || 1);
+        const price = Number(it.model_discounted_price ?? it.model_original_price ?? 0);
+        return {
+          id_do_pedido: orderSn,
+          status_do_pedido: String(ord.order_status || pushStatus || "READY_TO_SHIP"),
+          status_da_devolucao_reembolso: confirmedRet ? resolvedReturnStatus : "",
+          motivo_do_cancelamento: cancelOrRetReason,
+          data_de_criacao_do_pedido: ord.create_time
+            ? new Date(Number(ord.create_time) * 1000).toISOString()
+            : new Date().toISOString(),
+          data_prevista_de_envio: ord.ship_by_date
+            ? new Date(Number(ord.ship_by_date) * 1000).toISOString()
+            : "",
+          id_do_produto: String(it.item_id || orderSn),
+          id_da_variacao: it.model_id ? String(it.model_id) : "",
+          nome_da_variacao: it.model_name ? String(it.model_name) : "",
+          sku_principal: String(it.model_sku || it.item_sku || ""),
+          nome_do_produto: String(it.item_name || `Pedido Shopee ${orderSn}`),
+          quantidade: String(qty),
+          subtotal_do_produto: String(round2(price * qty)),
+          nome_de_usuario_comprador: String(ord.buyer_username || "Comprador Shopee"),
+          opcao_de_envio: String(ord.shipping_carrier || "Shopee Xpress"),
+        };
+      });
+
+      const count = await importShopeeOrdersRows(
+        scope,
+        account,
+        syntheticRows,
+        "shopee_api"
+      );
+      return { synced: true, ordersUpserted: count };
+    }
+  }
+
+  // Fallback para lojas Shopee em modo planilha: atualiza status local quando o push confirma devolução/cancelamento
+  if (orderSn && pushStatus) {
+    const { data: localRows, error: localErr } = await admin
+      .from("shopee_sales_orders")
+      .select("id, shipped_at, delivered_at, tracking_number, cancellation_reason")
+      .eq("shop_id", shopId)
+      .eq("order_sn", orderSn);
+
+    if (!localErr && Array.isArray(localRows) && localRows.length > 0) {
+      let updated = 0;
+      for (const local of localRows) {
+        const hadTransit = Boolean(
+          local.shipped_at || local.delivered_at || local.tracking_number
+        );
+        const nextStatus = resolveShopeeOrderStatus({
+          rawOrderStatus: returnSn ? "" : pushStatus,
+          rawReturnRefundStatus: returnSn ? pushStatus : "",
+          hadEnteredTransit: hadTransit,
+        });
+        if (nextStatus === "returned" || nextStatus === "cancelled") {
+          const { error: updErr } = await admin
+            .from("shopee_sales_orders")
+            .update({
+              status: nextStatus,
+              escrow_net_released: 0,
+              escrow_release_status: "cancelled",
+              cancellation_reason:
+                returnReason ||
+                (local.cancellation_reason ? String(local.cancellation_reason) : null) ||
+                (nextStatus === "returned"
+                  ? "Devolução / reembolso confirmado via Webhook Shopee"
+                  : "Cancelamento confirmado via Webhook Shopee"),
+            })
+            .eq("id", local.id);
+          if (!updErr) updated++;
+        }
+      }
+      return { synced: updated > 0, ordersUpserted: updated };
+    }
+  }
+
+  return { synced: false, ordersUpserted: 0, reason: "no_action_needed" };
 }
