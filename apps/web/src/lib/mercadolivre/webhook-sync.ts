@@ -167,9 +167,26 @@ export async function syncListingsStockInCatalog(params: {
       params.tokenRef
     );
 
-    if (!res.ok || !Array.isArray(res.data)) continue;
+    const resolvedEntries: Array<{ code?: number; body?: LiveItemStockBody }> = [];
+    if (res.ok && Array.isArray(res.data)) {
+      resolvedEntries.push(...res.data);
+    } else {
+      // Fallback individual caso `/items?ids=` retorne HTTP 403 ResourceDeprecated
+      for (const singleMlb of batch) {
+        const singleRes = await mlReadOnlyGet<LiveItemStockBody>(
+          `${ML_API_BASE}/items/${encodeURIComponent(singleMlb)}?attributes=id,available_quantity,sold_quantity,status,variations`,
+          params.account,
+          params.tokenRef
+        );
+        if (singleRes.ok && singleRes.data?.id) {
+          resolvedEntries.push({ code: 200, body: singleRes.data });
+        }
+      }
+    }
 
-    for (const entry of res.data) {
+    if (resolvedEntries.length === 0) continue;
+
+    for (const entry of resolvedEntries) {
       const body = entry?.body;
       if (entry?.code !== 200 || !body?.id) continue;
       const mlbKey = body.id.toUpperCase();
@@ -212,6 +229,24 @@ export async function syncListingsStockInCatalog(params: {
           .eq("id", localRow.id);
 
         if (!error) updatedCount += 1;
+      }
+
+      // Mantém também a hierarquia de 3 níveis (`ml_sale_options` + `ml_variations`) sincronizada em tempo real
+      const liveAvail = Math.max(0, Number(body.available_quantity ?? 0));
+      const liveSold = Math.max(0, Number(body.sold_quantity ?? 0));
+      const liveStatus = mapMlListingStatus(body.status);
+      const { data: optRow } = await admin
+        .from("ml_sale_options")
+        .update({ sold_quantity: liveSold, status: liveStatus })
+        .eq("item_id", mlbKey)
+        .select("user_product_id")
+        .maybeSingle();
+
+      if (optRow?.user_product_id) {
+        await admin
+          .from("ml_variations")
+          .update({ available_quantity: liveAvail })
+          .eq("user_product_id", String(optRow.user_product_id));
       }
     }
   }
